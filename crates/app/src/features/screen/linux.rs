@@ -2,10 +2,18 @@
 //! the window manager's client list, captures are the root window's pixels
 //! under a window (what a compositor shows), and input is XTEST.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::time::Duration;
 
+use atspi::object_ref::ObjectRefOwned;
+use atspi::proxy::{
+    accessible::AccessibleProxy, bus::BusProxy, component::ComponentProxy, text::TextProxy,
+    value::ValueProxy,
+};
+use atspi::{CoordType, Interface, Role as AtspiRole, State, zbus};
 use gentle_core::screen::{Button, Chord, Key, Window};
+use gentle_core::screen_risk::{Element, Focus, Role};
 use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::xproto::{
     self, Atom, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
@@ -309,6 +317,289 @@ pub fn window_at(at_x: f64, at_y: f64) -> Result<Window, String> {
     Err("no app can be told at that point (a Wayland window, or no window): click inside a window instead".into())
 }
 
+/// The accessibility element under `x`, `y` (X11 root pixels) and up to
+/// seven ancestors, nearest first. `None` asks the user (fails closed).
+pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
+    let (x, y) = (x.round(), y.round());
+    let range = f64::from(i16::MIN)..=f64::from(i16::MAX);
+    if !range.contains(&x) || !range.contains(&y) {
+        return None;
+    }
+    read_atspi(async {
+        AtspiApp::for_pid(w.pid)
+            .await?
+            .element_at(x as i32, y as i32)
+            .await
+    })
+}
+
+/// The accessibility element focused in `w`'s process. `None` asks the user.
+pub fn focused_in(w: &Window) -> Option<Focus> {
+    read_atspi(async { AtspiApp::for_pid(w.pid).await?.focused().await })
+}
+
+const AT_SPI_CALL_TIMEOUT: Duration = Duration::from_millis(250);
+const AT_SPI_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn read_atspi<T>(read: impl Future<Output = Option<T>>) -> Option<T> {
+    // zbus's method timeout only covers replies, not the handshake or the
+    // whole tree walk. Race the entire read without leaving a blocked thread.
+    smol::block_on(smol::future::or(
+        async {
+            smol::Timer::after(AT_SPI_READ_TIMEOUT).await;
+            None
+        },
+        read,
+    ))
+}
+
+struct AtspiApp {
+    bus: zbus::Connection,
+    root: ObjectRefOwned,
+}
+
+impl AtspiApp {
+    async fn for_pid(pid: u32) -> Option<Self> {
+        if pid == 0 {
+            return None;
+        }
+        let session = zbus::connection::Builder::session()
+            .ok()?
+            .method_timeout(AT_SPI_CALL_TIMEOUT)
+            .build()
+            .await
+            .ok()?;
+        let address = BusProxy::new(&session)
+            .await
+            .ok()?
+            .get_address()
+            .await
+            .ok()?;
+        let bus = zbus::connection::Builder::address(address.as_str())
+            .ok()?
+            .method_timeout(AT_SPI_CALL_TIMEOUT)
+            .build()
+            .await
+            .ok()?;
+        let registry = AccessibleProxy::builder(&bus)
+            .destination("org.a11y.atspi.Registry")
+            .ok()?
+            .build()
+            .await
+            .ok()?;
+        let dbus = zbus::fdo::DBusProxy::new(&bus).await.ok()?;
+        let mut root = None;
+        for app in registry.get_children().await.ok()? {
+            let name = app.name()?.clone();
+            if dbus
+                .get_connection_unix_process_id(name.into())
+                .await
+                .ok()?
+                != pid
+            {
+                continue;
+            }
+            // No reliable way to choose between multiple roots for this PID.
+            if root.replace(app).is_some() {
+                return None;
+            }
+        }
+        Some(Self { bus, root: root? })
+    }
+
+    fn owns(&self, node: &ObjectRefOwned) -> bool {
+        // Pin every object to the unique bus name whose PID was verified.
+        node.name().is_some() && node.name() == self.root.name()
+    }
+
+    async fn proxy<P>(&self, node: &ObjectRefOwned) -> Option<P>
+    where
+        P: zbus::proxy::Defaults + From<zbus::Proxy<'static>>,
+    {
+        if !self.owns(node) {
+            return None;
+        }
+        zbus::proxy::Builder::new(&self.bus)
+            .destination(node.name()?.clone())
+            .ok()?
+            .path(node.path().clone())
+            .ok()?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .ok()
+    }
+
+    async fn children(&self, node: &ObjectRefOwned) -> Option<Vec<ObjectRefOwned>> {
+        let accessible: AccessibleProxy<'_> = self.proxy(node).await?;
+        let children = accessible.get_children().await.ok()?;
+        children
+            .iter()
+            .all(|child| self.owns(child))
+            .then_some(children)
+    }
+
+    async fn element_at(&self, x: i32, y: i32) -> Option<Vec<Element>> {
+        let mut window = None;
+        for top in self.children(&self.root).await? {
+            let component: ComponentProxy<'_> = self.proxy(&top).await?;
+            if component.contains(x, y, CoordType::Screen).await.ok()?
+                && window.replace(top).is_some()
+            {
+                // Two top-level windows of the same process cover the point.
+                return None;
+            }
+        }
+        let window = window?;
+        let component: ComponentProxy<'_> = self.proxy(&window).await?;
+        let mut node = component
+            .get_accessible_at_point(x, y, CoordType::Screen)
+            .await
+            .ok()?;
+        if !self.owns(&node) || node == window || node == self.root {
+            return None;
+        }
+        let mut seen = HashSet::from([window, self.root.clone()]);
+        loop {
+            if !seen.insert(node.clone()) {
+                return None;
+            }
+            let accessible: AccessibleProxy<'_> = self.proxy(&node).await?;
+            if !accessible
+                .get_interfaces()
+                .await
+                .ok()?
+                .contains(Interface::Component)
+            {
+                break;
+            }
+            let component: ComponentProxy<'_> = self.proxy(&node).await?;
+            let child = component
+                .get_accessible_at_point(x, y, CoordType::Screen)
+                .await
+                .ok()?;
+            if child.is_null() || child == node {
+                break;
+            }
+            node = child;
+        }
+
+        let mut chain = Vec::new();
+        seen.clear();
+        for _ in 0..8 {
+            if !seen.insert(node.clone()) {
+                return None;
+            }
+            chain.push(self.element(&node).await?);
+            if node == self.root || chain.len() == 8 {
+                break;
+            }
+            let accessible: AccessibleProxy<'_> = self.proxy(&node).await?;
+            node = accessible.parent().await.ok()?;
+        }
+        Some(chain)
+    }
+
+    async fn focused(&self) -> Option<Focus> {
+        let mut pending = vec![self.root.clone()];
+        let mut seen = HashSet::new();
+        for _ in 0..2000 {
+            let node = pending.pop()?;
+            if !seen.insert(node.clone()) {
+                return None;
+            }
+            let accessible: AccessibleProxy<'_> = self.proxy(&node).await?;
+            let state = accessible.get_state().await.ok()?;
+            if state.contains(State::Defunct) {
+                return None;
+            }
+            if state.contains(State::Focused) {
+                return Some(Focus {
+                    element: self.element(&node).await?,
+                    is_default_button: state.contains(State::IsDefault),
+                    default_button: None,
+                    // Finding the window's default button isn't worth a second walk.
+                    default_unknown: true,
+                });
+            }
+            pending.extend(self.children(&node).await?.into_iter().rev());
+        }
+        None
+    }
+
+    async fn element(&self, node: &ObjectRefOwned) -> Option<Element> {
+        let accessible: AccessibleProxy<'_> = self.proxy(node).await?;
+        let native_role = accessible.get_role().await.ok()?;
+        if native_role == AtspiRole::Invalid {
+            return None;
+        }
+        let mut entry = None;
+        if native_role == AtspiRole::ComboBox {
+            for child in self.children(node).await? {
+                let accessible: AccessibleProxy<'_> = self.proxy(&child).await?;
+                if accessible.get_role().await.ok()? == AtspiRole::Entry {
+                    entry = Some(child);
+                    break;
+                }
+            }
+        }
+        let role = screen_role(native_role, entry.is_some());
+        let name = accessible.name().await.ok()?;
+        let description = accessible.description().await.ok()?;
+        // Never put password contents in a label that may reach a dialog.
+        let content = if role == Role::TextField && native_role != AtspiRole::PasswordText {
+            self.text_value(entry.as_ref().unwrap_or(node)).await?
+        } else {
+            String::new()
+        };
+        let label = [name.as_str(), description.as_str(), content.as_str()]
+            .into_iter()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(Element { role, label })
+    }
+
+    async fn text_value(&self, node: &ObjectRefOwned) -> Option<String> {
+        let accessible: AccessibleProxy<'_> = self.proxy(node).await?;
+        let interfaces = accessible.get_interfaces().await.ok()?;
+        if interfaces.contains(Interface::Text) {
+            let text: TextProxy<'_> = self.proxy(node).await?;
+            let length = text.character_count().await.ok()?;
+            // Avoid pulling a whole document into a short action label.
+            if (1..=256).contains(&length) {
+                return text.get_text(0, length).await.ok();
+            }
+        }
+        if interfaces.contains(Interface::Value) {
+            let value: ValueProxy<'_> = self.proxy(node).await?;
+            return Some(value.current_value().await.ok()?.to_string());
+        }
+        Some(String::new())
+    }
+}
+
+fn screen_role(role: AtspiRole, has_entry: bool) -> Role {
+    match role {
+        AtspiRole::Button | AtspiRole::PushButtonMenu => Role::Button,
+        AtspiRole::MenuItem | AtspiRole::CheckMenuItem | AtspiRole::RadioMenuItem => Role::MenuItem,
+        AtspiRole::Link => Role::Link,
+        AtspiRole::Entry | AtspiRole::Text | AtspiRole::PasswordText | AtspiRole::Editbar => {
+            Role::TextField
+        }
+        AtspiRole::ComboBox if has_entry => Role::TextField,
+        AtspiRole::Frame
+        | AtspiRole::Window
+        | AtspiRole::Panel
+        | AtspiRole::Filler
+        | AtspiRole::ScrollPane
+        | AtspiRole::DocumentWeb
+        | AtspiRole::DocumentFrame => Role::Container,
+        _ => Role::Other,
+    }
+}
+
 /// A PNG of what the screen shows where `w` is.
 pub fn capture_window(w: &Window) -> Result<Vec<u8>, String> {
     connect()?.capture(w.x, w.y, w.width, w.height)
@@ -580,6 +871,46 @@ impl Keyboard {
             .change_keyboard_mapping(1, code, per, &vec![0; usize::from(per)])
             .map_err(x)?;
         d.sync()
+    }
+}
+
+#[cfg(test)]
+mod atspi_tests {
+    use super::screen_role;
+    use atspi::Role as Native;
+    use gentle_core::screen_risk::Role;
+
+    #[test]
+    fn atspi_roles_map_to_screen_risk_roles() {
+        for (native, has_entry, expected) in [
+            (Native::Button, false, Role::Button),
+            (Native::PushButtonMenu, false, Role::Button),
+            (Native::ToggleButton, false, Role::Other),
+            (Native::MenuItem, false, Role::MenuItem),
+            (Native::CheckMenuItem, false, Role::MenuItem),
+            (Native::RadioMenuItem, false, Role::MenuItem),
+            (Native::Link, false, Role::Link),
+            (Native::Entry, false, Role::TextField),
+            (Native::Text, false, Role::TextField),
+            (Native::PasswordText, false, Role::TextField),
+            (Native::Editbar, false, Role::TextField),
+            (Native::ComboBox, true, Role::TextField),
+            (Native::ComboBox, false, Role::Other),
+            (Native::Label, false, Role::Other),
+            (Native::Frame, false, Role::Container),
+            (Native::Window, false, Role::Container),
+            (Native::Panel, false, Role::Container),
+            (Native::Filler, false, Role::Container),
+            (Native::ScrollPane, false, Role::Container),
+            (Native::DocumentWeb, false, Role::Container),
+            (Native::DocumentFrame, false, Role::Container),
+        ] {
+            assert_eq!(
+                screen_role(native, has_entry),
+                expected,
+                "{native:?}, entry={has_entry}"
+            );
+        }
     }
 }
 

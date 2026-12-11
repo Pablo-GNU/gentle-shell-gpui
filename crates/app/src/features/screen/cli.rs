@@ -339,11 +339,61 @@ fn authorize(w: &Window, op: &Op) -> Result<u64, Value> {
         id: native::app_id(w),
         name: w.app.clone(),
     };
-    // Nothing reads the target yet, which counts as risky (fails closed).
-    let risk = op_risk(op, None, None);
+    // What the platform reader sees at the target; unread counts as risky.
+    let (under, focus) = read_target(w, op);
+    // Judged on the whole labels; only the reason's start travels.
+    let risk = op_risk(op, under.as_deref(), focus.as_ref()).map(capped);
     let request = json!({ "op": "authorize", "app": app, "risk": risk });
     let wait = crate::platform::instance::SCREEN_WAIT + Duration::from_secs(5);
     granted(ask_app(&request, wait), &w.app)
+}
+
+/// What the accessibility reader sees where `op` lands on `w`: the element
+/// under a click (a point of the screen: window-relative plus the window's
+/// place, or a `--screen` point as is), the focused element for keys and text.
+fn read_target(
+    w: &Window,
+    op: &Op,
+) -> (
+    Option<Vec<gentle_core::screen_risk::Element>>,
+    Option<gentle_core::screen_risk::Focus>,
+) {
+    match *op {
+        Op::Click {
+            window: Some(_),
+            x,
+            y,
+            ..
+        } => (native::element_at(w, w.x + x, w.y + y), None),
+        Op::Click {
+            window: None, x, y, ..
+        } => (native::element_at(w, x, y), None),
+        Op::Type { .. } | Op::Key { .. } => (None, native::focused_in(w)),
+        _ => (None, None),
+    }
+}
+
+/// How much of a label reaches the app and its dialog: a field's value can
+/// be a whole document.
+const LABEL_CHARS: usize = 256;
+
+fn capped(risk: gentle_core::screen_risk::Risk) -> gentle_core::screen_risk::Risk {
+    use gentle_core::screen_risk::Risk;
+    let cut = |mut label: String| {
+        if let Some((at, _)) = label.char_indices().nth(LABEL_CHARS) {
+            label.truncate(at);
+        }
+        label
+    };
+    match risk {
+        Risk::Press { role, label } => Risk::Press {
+            role,
+            label: cut(label),
+        },
+        Risk::DefaultButton { label } => Risk::DefaultButton { label: cut(label) },
+        Risk::SendField { label } => Risk::SendField { label: cut(label) },
+        Risk::Unreadable => Risk::Unreadable,
+    }
 }
 
 /// The grant's epoch in the app's `answer` about `app`. No grant (or no
@@ -575,6 +625,24 @@ mod tests {
         assert_eq!(granted(Ok(ok(json!({ "epoch": 3 }))), "Firefox"), Ok(3));
         let refused = granted(Ok(ok(json!({}))), "Firefox").unwrap_err();
         assert_eq!(refused["error"]["kind"], "failed");
+    }
+
+    #[test]
+    fn the_whole_label_is_judged_but_only_its_start_travels() {
+        use gentle_core::screen_risk::{Act, Element, Risk, Role, assess};
+        // A risky word past the cut is still seen...
+        let label = format!("{} Send", "ñ".repeat(10_000));
+        let chain = [Element {
+            role: Role::Button,
+            label,
+        }];
+        let risk = assess(Act::Click(Some(&chain))).expect("risky");
+        // ...and only the label's start reaches the app and its dialog.
+        let Risk::Press { label, .. } = capped(risk) else {
+            panic!("a press");
+        };
+        assert_eq!(label.chars().count(), LABEL_CHARS);
+        assert_eq!(capped(Risk::Unreadable), Risk::Unreadable);
     }
 
     #[test]

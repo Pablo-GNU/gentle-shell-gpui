@@ -53,6 +53,8 @@ pub enum Role {
     MenuItem,
     Link,
     TextField,
+    /// A window, pane or group: hit, it means the real control is unknown.
+    Container,
     #[default]
     Other,
 }
@@ -71,6 +73,9 @@ pub struct Focus {
     pub element: Element,
     pub is_default_button: bool,
     pub default_button: Option<Element>,
+    /// The reader can't tell the window's default button: Return outside
+    /// a button may press one, so it asks.
+    pub default_unknown: bool,
 }
 
 /// An input, with what the reader could see of its target (`None`: nothing).
@@ -173,6 +178,9 @@ fn risky_return(focus: &Focus) -> Option<Risk> {
             label: label.to_string(),
         });
     }
+    if focus.default_unknown && !element.is_pressable() {
+        return Some(Risk::Unreadable);
+    }
     let default = focus.default_button.as_ref()?.label.trim();
     risky_word(default).map(|_| Risk::DefaultButton {
         label: default.to_string(),
@@ -182,6 +190,10 @@ fn risky_return(focus: &Focus) -> Option<Risk> {
 /// Why `act` needs a confirmation, or `None` when it doesn't.
 pub fn assess(act: Act<'_>) -> Option<Risk> {
     match act {
+        // Only a container under the point: the control there is unknown.
+        Act::Click(Some(chain)) if chain.first().is_some_and(|e| e.role == Role::Container) => {
+            Some(Risk::Unreadable)
+        }
         Act::Click(chain) => chain.map_or(Some(Risk::Unreadable), risky_click),
         Act::Return(focus) => focus.map_or(Some(Risk::Unreadable), risky_return),
         Act::Space(focus) => focus.map_or(Some(Risk::Unreadable), risky_space),
@@ -322,6 +334,7 @@ mod tests {
             element: element(Role::Button, "OK"),
             is_default_button: true,
             default_button: None,
+            default_unknown: false,
         };
         assert_eq!(
             assess(Act::Return(Some(&f))),
@@ -370,6 +383,7 @@ mod tests {
             element: element(Role::TextField, "Name"),
             is_default_button: false,
             default_button: Some(element(Role::Button, "Submit")),
+            default_unknown: false,
         };
         assert_eq!(
             assess(Act::Return(Some(&f))),
@@ -475,5 +489,54 @@ mod op_tests {
                 label: "Message".into()
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod reader_gap_tests {
+    use super::*;
+
+    fn element(role: Role, label: &str) -> Element {
+        Element {
+            role,
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn a_click_that_only_reaches_a_container_is_unreadable() {
+        // A window, pane or group under the point: the real control is unknown
+        // (custom-drawn, or a web view whose tree isn't built yet).
+        let window = [element(Role::Container, "Chat — Slack")];
+        assert_eq!(assess(Act::Click(Some(&window))), Some(Risk::Unreadable));
+        // Plain text in a container still isn't risky.
+        let text = [
+            element(Role::Other, "Delete"),
+            element(Role::Container, "Doc"),
+        ];
+        assert_eq!(assess(Act::Click(Some(&text))), None);
+    }
+
+    #[test]
+    fn return_in_a_field_asks_when_the_default_button_is_unknown() {
+        let field = Focus {
+            element: element(Role::TextField, "Card number"),
+            default_unknown: true,
+            ..Focus::default()
+        };
+        assert_eq!(assess(Act::Return(Some(&field))), Some(Risk::Unreadable));
+        // Known to have no risky default: as before.
+        let known = Focus {
+            default_unknown: false,
+            ..field.clone()
+        };
+        assert_eq!(assess(Act::Return(Some(&known))), None);
+        // A button's own Return is judged by the button.
+        let button = Focus {
+            element: element(Role::Button, "Open"),
+            default_unknown: true,
+            ..Focus::default()
+        };
+        assert_eq!(assess(Act::Return(Some(&button))), None);
     }
 }
