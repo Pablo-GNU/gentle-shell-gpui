@@ -62,6 +62,7 @@ pub mod remote_tab_close;
 pub mod screen;
 pub mod screen_blocklist;
 pub mod screen_desktop;
+pub mod screen_risk;
 pub mod scroll;
 pub mod session_stats;
 pub mod session_title;
