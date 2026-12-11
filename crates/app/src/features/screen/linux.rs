@@ -518,6 +518,8 @@ impl AtspiApp {
                     element: self.element(&node).await?,
                     is_default_button: state.contains(State::IsDefault),
                     default_button: None,
+                    // Finding the window's default button isn't worth a second walk.
+                    default_unknown: true,
                 });
             }
             pending.extend(self.children(&node).await?.into_iter().rev());
@@ -587,6 +589,13 @@ fn screen_role(role: AtspiRole, has_entry: bool) -> Role {
             Role::TextField
         }
         AtspiRole::ComboBox if has_entry => Role::TextField,
+        AtspiRole::Frame
+        | AtspiRole::Window
+        | AtspiRole::Panel
+        | AtspiRole::Filler
+        | AtspiRole::ScrollPane
+        | AtspiRole::DocumentWeb
+        | AtspiRole::DocumentFrame => Role::Container,
         _ => Role::Other,
     }
 }
@@ -888,6 +897,13 @@ mod atspi_tests {
             (Native::ComboBox, true, Role::TextField),
             (Native::ComboBox, false, Role::Other),
             (Native::Label, false, Role::Other),
+            (Native::Frame, false, Role::Container),
+            (Native::Window, false, Role::Container),
+            (Native::Panel, false, Role::Container),
+            (Native::Filler, false, Role::Container),
+            (Native::ScrollPane, false, Role::Container),
+            (Native::DocumentWeb, false, Role::Container),
+            (Native::DocumentFrame, false, Role::Container),
         ] {
             assert_eq!(
                 screen_role(native, has_entry),

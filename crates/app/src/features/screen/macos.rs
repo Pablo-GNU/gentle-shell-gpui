@@ -116,6 +116,8 @@ pub fn focused_in(w: &Window) -> Option<Focus> {
         element: ax_element(&focused)?,
         is_default_button,
         default_button,
+        // Read from the window's AXDefaultButton.
+        default_unknown: false,
     })
 }
 
@@ -210,6 +212,11 @@ fn role(ax_role: &str) -> Role {
         "AXMenuItem" | "AXMenuBarItem" => Role::MenuItem,
         "AXLink" => Role::Link,
         "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" => Role::TextField,
+        // Hit, these leave the control under the point unknown (custom-drawn,
+        // or a web view whose tree isn't built yet).
+        "AXWindow" | "AXGroup" | "AXScrollArea" | "AXSplitGroup" | "AXWebArea" | "AXLayoutArea" => {
+            Role::Container
+        }
         _ => Role::Other,
     }
 }
@@ -612,6 +619,12 @@ mod tests {
             ("AXTextArea", Role::TextField),
             ("AXComboBox", Role::TextField),
             ("AXSearchField", Role::TextField),
+            ("AXWindow", Role::Container),
+            ("AXGroup", Role::Container),
+            ("AXScrollArea", Role::Container),
+            ("AXSplitGroup", Role::Container),
+            ("AXWebArea", Role::Container),
+            ("AXLayoutArea", Role::Container),
             ("AXStaticText", Role::Other),
         ] {
             assert_eq!(role(ax_role), expected, "{ax_role}");

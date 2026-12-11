@@ -32,11 +32,13 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_ButtonControlTypeId,
-    UIA_CONTROLTYPE_ID, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_LegacyIAccessiblePatternId,
-    UIA_MenuItemControlTypeId, UIA_PATTERN_ID, UIA_SplitButtonControlTypeId, UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_ComboBoxControlTypeId,
+    UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_LegacyIAccessiblePatternId,
+    UIA_MenuItemControlTypeId, UIA_PATTERN_ID, UIA_PaneControlTypeId, UIA_SplitButtonControlTypeId,
+    UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -163,6 +165,8 @@ pub fn focused_in(w: &Window) -> Option<Focus> {
             element,
             is_default_button,
             default_button: None,
+            // UI Automation has no window default button to read.
+            default_unknown: true,
         })
     })
 }
@@ -175,6 +179,12 @@ fn role(control_type: i32) -> Role {
         UIA_EditControlTypeId | UIA_DocumentControlTypeId | UIA_ComboBoxControlTypeId => {
             Role::TextField
         }
+        // Hit, these leave the control under the point unknown (custom-drawn,
+        // or a web view whose tree isn't built yet).
+        UIA_WindowControlTypeId
+        | UIA_PaneControlTypeId
+        | UIA_GroupControlTypeId
+        | UIA_CustomControlTypeId => Role::Container,
         _ => Role::Other,
     }
 }
@@ -264,8 +274,17 @@ fn with_automation<T>(read: impl FnOnce(&IUIAutomation) -> Option<T>) -> Option<
         Some(ComApartment) // S_FALSE also increments the COM init count.
     };
     // SAFETY: COM is initialized on this thread and the class is not aggregated.
-    let automation =
+    let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    // A hung or paused app can't stall the read for UIA's default seconds:
+    // past half a second it fails, which counts as unreadable (asks).
+    if let Ok(bounded) = automation.cast::<IUIAutomation2>() {
+        // SAFETY: the client is live in this thread's COM apartment.
+        unsafe {
+            let _ = bounded.SetConnectionTimeout(500);
+            let _ = bounded.SetTransactionTimeout(500);
+        }
+    }
     read(&automation)
 }
 
@@ -831,6 +850,10 @@ mod tests {
             (UIA_EditControlTypeId.0, Role::TextField),
             (UIA_DocumentControlTypeId.0, Role::TextField),
             (UIA_ComboBoxControlTypeId.0, Role::TextField),
+            (UIA_WindowControlTypeId.0, Role::Container),
+            (UIA_PaneControlTypeId.0, Role::Container),
+            (UIA_GroupControlTypeId.0, Role::Container),
+            (UIA_CustomControlTypeId.0, Role::Container),
             (0, Role::Other),
         ] {
             assert_eq!(role(control_type), expected, "control type {control_type}");

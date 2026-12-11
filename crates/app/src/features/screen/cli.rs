@@ -357,7 +357,7 @@ fn read_target(
     Option<Vec<gentle_core::screen_risk::Element>>,
     Option<gentle_core::screen_risk::Focus>,
 ) {
-    match *op {
+    let (under, focus) = match *op {
         Op::Click {
             window: Some(_),
             x,
@@ -369,7 +369,25 @@ fn read_target(
         } => (native::element_at(w, x, y), None),
         Op::Type { .. } | Op::Key { .. } => (None, native::focused_in(w)),
         _ => (None, None),
+    };
+    let under = under.map(|chain| chain.into_iter().map(capped).collect());
+    let focus = focus.map(|f| gentle_core::screen_risk::Focus {
+        element: capped(f.element),
+        default_button: f.default_button.map(capped),
+        ..f
+    });
+    (under, focus)
+}
+
+/// How much of an element's label reaches the risk check, the app and its
+/// dialog: a field's value can be a whole document.
+const LABEL_CHARS: usize = 256;
+
+fn capped(mut element: gentle_core::screen_risk::Element) -> gentle_core::screen_risk::Element {
+    if let Some((at, _)) = element.label.char_indices().nth(LABEL_CHARS) {
+        element.label.truncate(at);
     }
+    element
 }
 
 /// The grant's epoch in the app's `answer` about `app`. No grant (or no
@@ -601,6 +619,21 @@ mod tests {
         assert_eq!(granted(Ok(ok(json!({ "epoch": 3 }))), "Firefox"), Ok(3));
         let refused = granted(Ok(ok(json!({}))), "Firefox").unwrap_err();
         assert_eq!(refused["error"]["kind"], "failed");
+    }
+
+    #[test]
+    fn read_labels_are_cut_so_a_document_never_travels_whole() {
+        use gentle_core::screen_risk::{Element, Role};
+        let document = Element {
+            role: Role::TextField,
+            label: "ñ".repeat(10_000),
+        };
+        assert_eq!(capped(document).label.chars().count(), LABEL_CHARS);
+        let short = Element {
+            role: Role::Button,
+            label: "Send".into(),
+        };
+        assert_eq!(capped(short.clone()), short);
     }
 
     #[test]
