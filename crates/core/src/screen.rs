@@ -153,6 +153,27 @@ pub fn matches(w: &Window, app: Option<&str>, pid: Option<u32>) -> bool {
         && pid.is_none_or(|pid| w.pid == pid)
 }
 
+/// Whether input for `target` would reach its app, judged from `windows`
+/// listed frontmost first after bringing it forward: the frontmost window
+/// at `at` (a point in `target`'s own coordinates) for a click or scroll,
+/// the frontmost window of all for keys and text. Another app's window
+/// there (another app, or Gentle Shell asking the user something) means no.
+pub fn reaches(windows: &[Window], target: &Window, at: Option<(f64, f64)>) -> bool {
+    if !windows.iter().any(|w| w.id == target.id) {
+        return false;
+    }
+    let front = match at {
+        None => windows.first(),
+        Some((x, y)) => {
+            let (x, y) = (target.x + x, target.y + y);
+            windows
+                .iter()
+                .find(|w| (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y))
+        }
+    };
+    front.is_some_and(|w| w.pid == target.pid)
+}
+
 // ── Keys ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -523,5 +544,66 @@ mod tests {
         assert_eq!(pick(&list, Some("calc"), None).map(|w| w.id), Some(2));
         assert_eq!(pick(&list, None, Some(10)).map(|w| w.id), Some(1));
         assert_eq!(pick(&list, Some("finder"), Some(20)), None);
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::*;
+
+    fn win(id: u64, pid: u32, x: f64, y: f64, w: f64, h: f64) -> Window {
+        Window {
+            id,
+            pid,
+            app: format!("app{pid}"),
+            title: String::new(),
+            x,
+            y,
+            width: w,
+            height: h,
+        }
+    }
+
+    #[test]
+    fn a_click_reaches_the_target_only_where_nothing_else_covers_it() {
+        let target = win(1, 10, 100., 100., 400., 300.);
+        let dialog = win(2, 99, 200., 150., 100., 80.); // Gentle Shell, in front
+        let list = [dialog, target.clone()];
+        assert!(
+            !reaches(&list, &target, Some((150., 100.))),
+            "under the dialog"
+        );
+        assert!(reaches(&list, &target, Some((10., 10.))), "beside it");
+    }
+
+    #[test]
+    fn the_targets_own_windows_in_front_still_count_as_the_target() {
+        let target = win(1, 10, 0., 0., 400., 300.);
+        let its_dialog = win(3, 10, 50., 50., 100., 100.);
+        assert!(reaches(
+            &[its_dialog.clone(), target.clone()],
+            &target,
+            Some((60., 60.))
+        ));
+        assert!(reaches(&[its_dialog, target.clone()], &target, None));
+    }
+
+    #[test]
+    fn keys_reach_the_target_only_when_its_app_is_in_front() {
+        let target = win(1, 10, 0., 0., 400., 300.);
+        let other = win(2, 99, 500., 500., 10., 10.);
+        assert!(reaches(&[target.clone(), other.clone()], &target, None));
+        assert!(!reaches(&[other, target.clone()], &target, None));
+    }
+
+    #[test]
+    fn a_target_no_longer_listed_or_a_point_outside_every_window_is_not_reached() {
+        let target = win(1, 10, 0., 0., 100., 100.);
+        assert!(!reaches(&[], &target, None));
+        assert!(!reaches(
+            std::slice::from_ref(&target),
+            &target,
+            Some((150., 50.))
+        ));
     }
 }

@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use gentle_core::screen::{
-    Op, Window, error, matches, may_drive, ok, parse_args, parse_keys, pick,
+    Op, Window, error, matches, may_drive, ok, parse_args, parse_keys, pick, reaches,
 };
 use gentle_core::screen_blocklist::AppIdentity;
 use gentle_core::screen_desktop::type_pieces;
@@ -129,6 +129,7 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     }
     native::input_ready().map_err(|e| error("permission", e))?;
     native::focus(w).map_err(|e| error("failed", e))?;
+    in_front(w, &op)?;
     let done = match op {
         Op::Click {
             x,
@@ -173,6 +174,34 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     // Let the app react before the agent looks again.
     std::thread::sleep(Duration::from_millis(200));
     Ok(ok(json!({ "done": true })))
+}
+
+/// Send nothing unless the input would reach `w`'s app: after focusing
+/// it, the window in front (at the click point, or of all for keys) must
+/// be its app's, never another app or Gentle Shell asking the user
+/// something. Window managers raise windows a moment later, so it looks
+/// again for up to half a second.
+fn in_front(w: &Window, op: &Op) -> Result<(), Value> {
+    let at = match *op {
+        Op::Click { x, y, .. } => Some((x, y)),
+        Op::Scroll { x, y, .. } => Some((x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.))),
+        _ => None,
+    };
+    for attempt in 0..5 {
+        if reaches(&windows()?, w, at) {
+            return Ok(());
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Err(error(
+        "covered",
+        format!(
+            "another window is in front of {} there, so nothing was sent; take a screenshot and try again",
+            w.app
+        ),
+    ))
 }
 
 const STOPPED: &str = "desktop control ended";
