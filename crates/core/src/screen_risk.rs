@@ -5,6 +5,9 @@
 //! the platform readers (macOS AX, Windows UI Automation, Linux AT-SPI) map
 //! theirs to, and a structured [`Risk`] the app words in the user's language.
 
+#[cfg(any(windows, test))]
+pub mod windows;
+
 /// Words that make an action risky, in English and Spanish. `place order` is a phrase.
 const RISKY: &[&str] = &[
     "send",
