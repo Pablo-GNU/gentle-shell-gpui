@@ -42,6 +42,18 @@ pub fn init(cx: &mut App) {
         window: None,
         ticking: false,
     });
+    // The notice lives in one window: closing it ends the grant, so control
+    // never runs unseen.
+    cx.on_window_closed(|cx, closed| {
+        let host = cx.global::<DesktopControl>().window;
+        if host.is_some_and(|h| h.window_id() == closed) {
+            cx.update_global::<DesktopControl, _>(|control, _| {
+                control.session.end(End::Stopped);
+                control.window = None;
+            });
+        }
+    })
+    .detach();
 }
 
 fn grant(window: &mut Window, cx: &mut App) {

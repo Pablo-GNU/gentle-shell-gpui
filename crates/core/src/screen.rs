@@ -159,9 +159,11 @@ pub fn matches(w: &Window, app: Option<&str>, pid: Option<u32>) -> bool {
 /// the frontmost window of all for keys and text. Another app's window
 /// there (another app, or Gentle Shell asking the user something) means no.
 pub fn reaches(windows: &[Window], target: &Window, at: Option<(f64, f64)>) -> bool {
-    if !windows.iter().any(|w| w.id == target.id) {
+    // Where the window is now: raising it may have moved it (restored from
+    // minimized, placed by the window manager).
+    let Some(target) = windows.iter().find(|w| w.id == target.id) else {
         return false;
-    }
+    };
     let front = match at {
         None => windows.first(),
         Some((x, y)) => {
@@ -604,6 +606,39 @@ mod reach_tests {
             std::slice::from_ref(&target),
             &target,
             Some((150., 50.))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod reach_moved_tests {
+    use super::*;
+
+    #[test]
+    fn a_window_that_moved_when_raised_is_judged_where_it_is_now() {
+        // Listed minimized (Windows parks it at -32000) before focusing...
+        let before = Window {
+            id: 1,
+            pid: 10,
+            app: "a".into(),
+            title: String::new(),
+            x: -32000.,
+            y: -32000.,
+            width: 160.,
+            height: 28.,
+        };
+        // ...and restored to its real place once raised.
+        let now = Window {
+            x: 100.,
+            y: 100.,
+            width: 400.,
+            height: 300.,
+            ..before.clone()
+        };
+        assert!(reaches(
+            std::slice::from_ref(&now),
+            &before,
+            Some((50., 50.))
         ));
     }
 }

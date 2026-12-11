@@ -127,6 +127,18 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     if !still() {
         return Err(stopped());
     }
+    // Before each piece of text and each key chord: the grant still holds
+    // and the target's app is still in front (a window that came forward
+    // meanwhile, such as Gentle Shell asking the user, gets nothing).
+    let go_on = || {
+        if !still() {
+            Err(STOPPED.to_string())
+        } else if !windows().is_ok_and(|now| reaches(&now, w, None)) {
+            Err(COVERED.to_string())
+        } else {
+            Ok(())
+        }
+    };
     native::input_ready().map_err(|e| error("permission", e))?;
     native::focus(w).map_err(|e| error("failed", e))?;
     in_front(w, &op)?;
@@ -142,26 +154,16 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
             native::click(w, x, y, button, count)
         }
         // Under a grant, typing goes in short pieces so Stop cuts it.
-        Op::Type { text, .. } if epoch.is_some() => {
-            type_pieces(&text).into_iter().try_for_each(|piece| {
-                if still() {
-                    native::type_text(w, piece)
-                } else {
-                    Err(STOPPED.into())
-                }
-            })
-        }
-        Op::Type { text, .. } => native::type_text(w, &text),
+        // Text goes in short pieces, each checked like a key chord.
+        Op::Type { text, .. } => type_pieces(&text)
+            .into_iter()
+            .try_for_each(|piece| go_on().and_then(|()| native::type_text(w, piece))),
         Op::Key { keys, .. } => parse_keys(&keys)
             .map_err(|e| e.to_string())
             .and_then(|chords| {
-                chords.iter().try_for_each(|c| {
-                    if still() {
-                        native::key(w, c)
-                    } else {
-                        Err(STOPPED.into())
-                    }
-                })
+                chords
+                    .iter()
+                    .try_for_each(|c| go_on().and_then(|()| native::key(w, c)))
             }),
         Op::Scroll { x, y, dy, .. } => {
             let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
@@ -205,6 +207,7 @@ fn in_front(w: &Window, op: &Op) -> Result<(), Value> {
 }
 
 const STOPPED: &str = "desktop control ended";
+const COVERED: &str = "another window came in front";
 
 /// How long a grant check between pieces of input may wait for the app.
 const HOLDS_WAIT: Duration = Duration::from_secs(2);
@@ -218,10 +221,13 @@ fn stopped() -> Value {
 
 /// An input that failed: cut by the end of the grant, or by the OS.
 fn input_error(e: String) -> Value {
-    if e == STOPPED {
-        stopped()
-    } else {
-        error("failed", e)
+    match e.as_str() {
+        STOPPED => stopped(),
+        COVERED => error(
+            "covered",
+            "another window came in front while sending, so the rest wasn't sent; take a screenshot and try again",
+        ),
+        _ => error("failed", e),
     }
 }
 
@@ -466,6 +472,7 @@ mod tests {
     #[test]
     fn input_cut_by_the_end_of_the_grant_reads_as_stopped() {
         assert_eq!(input_error(STOPPED.into())["error"]["kind"], "stopped");
+        assert_eq!(input_error(COVERED.into())["error"]["kind"], "covered");
         assert_eq!(
             input_error("XTEST failed".into()),
             error("failed", "XTEST failed")
