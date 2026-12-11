@@ -28,7 +28,8 @@ struct Entry {
 /// What [`blocked_reason`] answers for an app it can't identify.
 pub const UNIDENTIFIED: &str = "an app that can't be identified";
 
-const OWN_LABEL: &str = "Gentle Shell";
+/// What [`blocked_reason`] answers for Gentle Shell itself.
+pub const OWN_LABEL: &str = "Gentle Shell";
 
 const MACOS: &[Entry] = &[
     Entry {

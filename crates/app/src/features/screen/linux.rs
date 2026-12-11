@@ -236,6 +236,79 @@ pub fn windows() -> Result<Vec<Window>, String> {
     Ok(found)
 }
 
+/// The whole screen as a window: where `--screen` points live (root pixels).
+pub fn screen_window() -> Result<Window, String> {
+    let d = connect()?;
+    Ok(Window {
+        id: 0,
+        pid: 0,
+        app: String::new(),
+        title: String::new(),
+        x: 0.,
+        y: 0.,
+        width: f64::from(d.width),
+        height: f64::from(d.height),
+    })
+}
+
+/// The app at a point of the screen: going down from the root, the first
+/// window there that names its process (an app, a panel, the desktop).
+/// None does (a native Wayland window, the bare root): an error, so input
+/// never goes where no app can be checked.
+pub fn window_at(at_x: f64, at_y: f64) -> Result<Window, String> {
+    let d = connect()?;
+    let pid_atom = d.atom("_NET_WM_PID")?;
+    let (px, py) = (at_x as i16, at_y as i16);
+    let mut current = d.root;
+    // A window tree is shallow; the bound only guards a broken one.
+    for _ in 0..16 {
+        let child = d
+            .conn
+            .translate_coordinates(d.root, current, px, py)
+            .map_err(x)?
+            .reply()
+            .map_err(x)?
+            .child;
+        if child == x11rb::NONE {
+            break;
+        }
+        current = child;
+        let Some(pid) = d
+            .property(child, pid_atom, AtomEnum::CARDINAL)
+            .and_then(|p| p.value32()?.next())
+        else {
+            continue;
+        };
+        // WM_CLASS is "instance\0class\0".
+        let app = d
+            .property(child, AtomEnum::WM_CLASS, AtomEnum::STRING)
+            .map(|p| {
+                let parts: Vec<&[u8]> = p.value.split(|b| *b == 0).collect();
+                String::from_utf8_lossy(parts.get(1).filter(|c| !c.is_empty()).unwrap_or(&parts[0]))
+                    .into_owned()
+            })
+            .unwrap_or_default();
+        let geometry = d.conn.get_geometry(child).map_err(x)?.reply().map_err(x)?;
+        let origin = d
+            .conn
+            .translate_coordinates(child, d.root, 0, 0)
+            .map_err(x)?
+            .reply()
+            .map_err(x)?;
+        return Ok(Window {
+            id: u64::from(child),
+            pid,
+            app,
+            title: String::new(),
+            x: f64::from(origin.dst_x),
+            y: f64::from(origin.dst_y),
+            width: f64::from(geometry.width),
+            height: f64::from(geometry.height),
+        });
+    }
+    Err("no app can be told at that point (a Wayland window, or no window): click inside a window instead".into())
+}
+
 /// A PNG of what the screen shows where `w` is.
 pub fn capture_window(w: &Window) -> Result<Vec<u8>, String> {
     connect()?.capture(w.x, w.y, w.width, w.height)

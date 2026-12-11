@@ -47,7 +47,9 @@ pub enum Op {
     },
     /// Click at `x`, `y` in the window (its screenshot's pixels).
     Click {
-        window: u64,
+        /// `None`: a point of the whole screen (desktop control only).
+        #[serde(default)]
+        window: Option<u64>,
         x: f64,
         y: f64,
         #[serde(default)]
@@ -61,7 +63,9 @@ pub enum Op {
     Key { window: u64, keys: String },
     /// Scroll by `dy` (positive is down) at `x`, `y`, or the window's middle.
     Scroll {
-        window: u64,
+        /// `None`: a point of the whole screen (desktop control only).
+        #[serde(default)]
+        window: Option<u64>,
         #[serde(default)]
         x: Option<f64>,
         #[serde(default)]
@@ -89,10 +93,8 @@ impl Op {
     /// The window an input op drives.
     pub fn input_window(&self) -> Option<u64> {
         match self {
-            Op::Click { window, .. }
-            | Op::Type { window, .. }
-            | Op::Key { window, .. }
-            | Op::Scroll { window, .. } => Some(*window),
+            Op::Click { window, .. } | Op::Scroll { window, .. } => *window,
+            Op::Type { window, .. } | Op::Key { window, .. } => Some(*window),
             _ => None,
         }
     }
@@ -285,13 +287,16 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen windows [--app NAME] [--pid N]
   gentle-screen screenshot [--window ID | --app NAME | --pid N]   (the whole screen without one)
   gentle-screen click <window> <x> <y> [--right] [--double]
+  gentle-screen click --screen <x> <y> [--right] [--double]   (a point of the whole screen)
   gentle-screen type <window> <text>
   gentle-screen key <window> <keys>        enter, cmd+s, ctrl+shift+tab (several, spaced)
   gentle-screen scroll <window> <dy> [--at X,Y]
+  gentle-screen scroll --screen <dy> [--at X,Y]
   gentle-screen quit <pid>
   gentle-screen --json '<op>'
 
-x and y are pixels of that window's screenshot. Input reaches apps
+x and y are pixels of that window's screenshot (with --screen, of the whole
+screen's: input there needs desktop control). Input reaches apps
 `launch` started, and the user's other apps once they allow desktop
 control in the Gentle Shell app. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
 
@@ -370,19 +375,27 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             app: flag("--app").map(str::to_string),
             pid: pid(flag("--pid"))?,
         }),
-        "click" => Ok(Op::Click {
-            window: window()?,
-            x: number(word(2)?, "x")?,
-            y: number(word(3)?, "y")?,
-            button: if has("--right") {
-                Button::Right
-            } else if has("--middle") {
-                Button::Middle
+        "click" => {
+            // `--screen`: a point of the whole screen, with no window word.
+            let (window, at) = if has("--screen") {
+                (None, 1)
             } else {
-                Button::Left
-            },
-            count: if has("--double") { 2 } else { 1 },
-        }),
+                (Some(window()?), 2)
+            };
+            Ok(Op::Click {
+                window,
+                x: number(word(at)?, "x")?,
+                y: number(word(at + 1)?, "y")?,
+                button: if has("--right") {
+                    Button::Right
+                } else if has("--middle") {
+                    Button::Middle
+                } else {
+                    Button::Left
+                },
+                count: if has("--double") { 2 } else { 1 },
+            })
+        }
         "type" => Ok(Op::Type {
             window: window()?,
             text: words
@@ -410,9 +423,14 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                     Ok::<_, String>((number(x.trim(), "x")?, number(y.trim(), "y")?))
                 })
                 .transpose()?;
+            let (window, first) = if has("--screen") {
+                (None, 1)
+            } else {
+                (Some(window()?), 2)
+            };
             Ok(Op::Scroll {
-                window: window()?,
-                dy: number(word(2)?, "dy")?,
+                window,
+                dy: number(word(first)?, "dy")?,
                 x: at.map(|a| a.0),
                 y: at.map(|a| a.1),
             })
@@ -452,7 +470,7 @@ mod tests {
         assert_eq!(
             parse_args(&args("click 42 10 20.5 --double")).unwrap(),
             Op::Click {
-                window: 42,
+                window: Some(42),
                 x: 10.,
                 y: 20.5,
                 button: Button::Left,
@@ -470,7 +488,7 @@ mod tests {
         assert_eq!(
             parse_args(&args("scroll 42 300 --at 5,6")).unwrap(),
             Op::Scroll {
-                window: 42,
+                window: Some(42),
                 x: Some(5.),
                 y: Some(6.),
                 dy: 300.
@@ -489,7 +507,7 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Op>(json).unwrap(),
             Op::Click {
-                window: 7,
+                window: Some(7),
                 x: 1.,
                 y: 2.,
                 button: Button::Left,
@@ -651,5 +669,57 @@ mod reach_moved_tests {
             Some((50., 50.)),
             false,
         ));
+    }
+}
+
+#[cfg(test)]
+mod screen_point_tests {
+    use super::*;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn click_and_scroll_can_aim_at_a_point_of_the_whole_screen() {
+        assert_eq!(
+            parse_args(&args("click --screen 1722 1416")).unwrap(),
+            Op::Click {
+                window: None,
+                x: 1722.,
+                y: 1416.,
+                button: Button::Left,
+                count: 1
+            }
+        );
+        assert_eq!(
+            parse_args(&args("scroll --screen 300 --at 10,20")).unwrap(),
+            Op::Scroll {
+                window: None,
+                x: Some(10.),
+                y: Some(20.),
+                dy: 300.
+            }
+        );
+        // The tool's JSON simply leaves the window out.
+        let op: Op = serde_json::from_value(serde_json::json!({"op":"click","x":5,"y":6})).unwrap();
+        assert_eq!(op.input_window(), None);
+        assert!(matches!(op, Op::Click { window: None, .. }));
+    }
+
+    #[test]
+    fn a_window_still_aims_inside_it() {
+        assert_eq!(
+            parse_args(&args("click 42 10 20")).unwrap().input_window(),
+            Some(42)
+        );
+        assert_eq!(
+            parse_args(&args("scroll 42 300")).unwrap().input_window(),
+            Some(42)
+        );
+        assert_eq!(
+            parse_args(&args("type 42 hi")).unwrap().input_window(),
+            Some(42)
+        );
     }
 }

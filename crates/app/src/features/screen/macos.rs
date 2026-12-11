@@ -18,9 +18,9 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use core_graphics::window::{
-    copy_window_info, kCGNullWindowID, kCGWindowBounds, kCGWindowLayer,
-    kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly, kCGWindowName,
-    kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
+    CGWindowListOption, copy_window_info, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds,
+    kCGWindowLayer, kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly,
+    kCGWindowName, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 use gentle_core::screen::{Button, Chord, Key, Window};
 
@@ -32,11 +32,41 @@ unsafe extern "C" {
 /// On-screen app windows (layer 0), frontmost first, as the window server
 /// orders them.
 pub fn windows() -> Result<Vec<Window>, String> {
-    let list = copy_window_info(
+    list_windows(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-        kCGNullWindowID,
+        true,
     )
-    .ok_or("the window server gave no window list")?;
+}
+
+/// The whole screen as a window: where `--screen` points live, in points.
+pub fn screen_window() -> Result<Window, String> {
+    let bounds = core_graphics::display::CGDisplay::main().bounds();
+    Ok(Window {
+        id: 0,
+        pid: 0,
+        app: String::new(),
+        title: String::new(),
+        x: 0.,
+        y: 0.,
+        width: bounds.size.width,
+        height: bounds.size.height,
+    })
+}
+
+/// The frontmost visible window at a point of the screen, the Dock, the
+/// menu bar and the desktop included.
+pub fn window_at(x: f64, y: f64) -> Result<Window, String> {
+    list_windows(kCGWindowListOptionOnScreenOnly, false)?
+        .into_iter()
+        .find(|w| (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y))
+        .ok_or_else(|| "nothing is on screen at that point".to_string())
+}
+
+/// On-screen windows, frontmost first: only apps' own (layer 0, not tiny)
+/// with `apps_only`, otherwise every visible one.
+fn list_windows(options: CGWindowListOption, apps_only: bool) -> Result<Vec<Window>, String> {
+    let list = copy_window_info(options, kCGNullWindowID)
+        .ok_or("the window server gave no window list")?;
     // SAFETY: the window list holds dictionaries.
     let list: CFArray<CFDictionary<CFString, CFType>> =
         unsafe { CFArray::wrap_under_get_rule(list.as_concrete_TypeRef()) };
@@ -55,7 +85,14 @@ pub fn windows() -> Result<Vec<Window>, String> {
                 .map(|s| s.to_string())
                 .unwrap_or_default()
         };
-        if number(unsafe { kCGWindowLayer }) != Some(0) {
+        if apps_only && number(unsafe { kCGWindowLayer }) != Some(0) {
+            continue;
+        }
+        let alpha = info
+            .find(key(unsafe { kCGWindowAlpha }))
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_f64());
+        if alpha == Some(0.) {
             continue;
         }
         let (Some(id), Some(pid)) = (
@@ -82,7 +119,7 @@ pub fn windows() -> Result<Vec<Window>, String> {
         };
         let (width, height) = (field("Width"), field("Height"));
         // Menu-bar extras and invisible helpers come as tiny windows.
-        if width < 40. || height < 40. {
+        if apps_only && (width < 40. || height < 40.) {
             continue;
         }
         windows.push(Window {
