@@ -155,6 +155,8 @@ pub enum Answer {
     Allow {
         epoch: u64,
     },
+    /// No grant yet: ask the user for one, then answer again.
+    AskGrant,
     /// Allowed once the user confirms `risk` (and the grant still holds).
     Confirm {
         epoch: u64,
@@ -192,11 +194,15 @@ pub fn answer(session: &Session, now_ms: u64, own_pid: u32, request: &Request) -
                     kind: "blocked",
                     message: format!("desktop control never drives {label}"),
                 },
-                Access::NotGranted | Access::Launched => Answer::Refuse {
-                    kind: "not_granted",
-                    message: "desktop control is off; the user turns it on in the Gentle Shell app"
-                        .into(),
+                // A blocked app is refused without bothering the user.
+                Access::NotGranted => match blocked_reason(app, own_pid) {
+                    Some(label) => Answer::Refuse {
+                        kind: "blocked",
+                        message: format!("desktop control never drives {label}"),
+                    },
+                    None => Answer::AskGrant,
                 },
+                Access::Launched => Answer::AskGrant,
             }
         }
     }
@@ -210,6 +216,10 @@ pub fn reply(answer: &Answer) -> serde_json::Value {
         Answer::Confirm { .. } => {
             crate::screen::error("declined", "the user didn't confirm this input")
         }
+        Answer::AskGrant => crate::screen::error(
+            "not_granted",
+            "desktop control is off and the user didn't turn it on",
+        ),
         Answer::Refuse { kind, message } => crate::screen::error(kind, message.clone()),
     }
 }
@@ -509,11 +519,22 @@ mod protocol_tests {
     }
 
     #[test]
-    fn without_a_grant_input_is_refused() {
+    fn without_a_grant_the_app_asks_the_user_first() {
         let session = Session::default();
         assert_eq!(
-            refused(answer(&session, NOW, OWN, &authorize("firefox", None))),
-            "not_granted"
+            answer(&session, NOW, OWN, &authorize("firefox", None)),
+            Answer::AskGrant
+        );
+        // Unanswered, it is no grant.
+        assert_eq!(reply(&Answer::AskGrant)["error"]["kind"], "not_granted");
+    }
+
+    #[test]
+    fn a_blocked_app_is_refused_without_asking() {
+        let session = Session::default();
+        assert_eq!(
+            refused(answer(&session, NOW, OWN, &authorize("keepassxc", None))),
+            "blocked"
         );
     }
 
@@ -566,8 +587,8 @@ mod protocol_tests {
         );
         session.end(End::Stopped);
         assert_eq!(
-            refused(answer(&session, NOW, OWN, &authorize("firefox", None))),
-            "not_granted"
+            answer(&session, NOW, OWN, &authorize("firefox", None)),
+            Answer::AskGrant
         );
     }
 

@@ -1,14 +1,24 @@
 //! Desktop control: the one app-wide grant that lets an agent's
 //! `gentle-screen` input reach the user's apps, not only the ones it
 //! launched. The grant lives only here, in the running app's memory, and
-//! only the user starts it; `gentle-screen` asks before each input
-//! ([`request`]) and any failure to ask is a refusal. The rules are
+//! only the user gives it: the first input to one of their apps brings the
+//! window forward and asks ([`request`]); a risky input asks again. Any
+//! failure to ask, or to answer, is a refusal. The rules are
 //! `gentle_core::screen_desktop`.
 
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use gentle_core::screen_desktop::{self as rules, Request, Session};
-use gpui_kit::{App, Global};
+use gentle_core::screen_desktop::{self as rules, Answer, Request, Session};
+use gentle_core::screen_risk::Risk;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::{App, BorrowAppContext as _, Global, SharedString, Window};
+use serde_json::Value;
+
+use crate::shared::language;
 
 struct DesktopControl {
     session: Session,
@@ -32,25 +42,169 @@ impl DesktopControl {
     }
 }
 
-/// Answer one `gentle-screen` request. A risky input waits for a
-/// confirmation, which this answer never gives on its own: until the user
-/// confirms, it is declined.
-pub fn request(
-    request: serde_json::Value,
-    reply: std::sync::mpsc::Sender<serde_json::Value>,
-    cx: &mut App,
-) {
-    let answer = match serde_json::from_value::<Request>(request) {
-        Ok(request) => {
-            let control = cx.global::<DesktopControl>();
-            rules::reply(&rules::answer(
-                &control.session,
-                control.now_ms(),
-                std::process::id(),
-                &request,
-            ))
+fn answer(request: &Request, cx: &App) -> Answer {
+    let control = cx.global::<DesktopControl>();
+    rules::answer(
+        &control.session,
+        control.now_ms(),
+        std::process::id(),
+        request,
+    )
+}
+
+/// Answer one `gentle-screen` request in the main `window`, asking the user
+/// when it needs a grant or a confirmation.
+pub fn request(request: Value, reply: Sender<Value>, window: &mut Window, cx: &mut App) {
+    match serde_json::from_value::<Request>(request) {
+        Ok(request) => decide(request, reply, window, cx),
+        Err(e) => {
+            let _ = reply.send(gentle_core::screen::error("bad_request", e.to_string()));
         }
-        Err(e) => gentle_core::screen::error("bad_request", e.to_string()),
+    }
+}
+
+fn decide(request: Request, reply: Sender<Value>, window: &mut Window, cx: &mut App) {
+    let answer = answer(&request, cx);
+    let ask = matches!(answer, Answer::AskGrant | Answer::Confirm { .. });
+    // One question at a time: an agent asking while the user answers
+    // another is refused, never stacked.
+    if ask && window.has_active_dialog(cx) {
+        let _ = reply.send(gentle_core::screen::error(
+            "declined",
+            "the user is answering another question in the Gentle Shell app",
+        ));
+        return;
+    }
+    match answer {
+        Answer::AskGrant => {
+            bring_forward(window, cx);
+            ask_grant(window, cx, move |granted, window, cx| {
+                if !granted {
+                    let _ = reply.send(declined());
+                    return;
+                }
+                cx.update_global::<DesktopControl, _>(|control, _| {
+                    let now = control.now_ms();
+                    control.session.grant(now);
+                });
+                // Granted: the same input may still need its confirmation.
+                decide(request.clone(), reply.clone(), window, cx);
+            });
+        }
+        Answer::Confirm { epoch, risk } => {
+            let app = match &request {
+                Request::Authorize { app, .. } => app.name.clone(),
+                Request::Holds { .. } => String::new(),
+            };
+            bring_forward(window, cx);
+            confirm_risk(window, cx, &risk, &app, move |allowed, _, cx| {
+                let control = cx.global::<DesktopControl>();
+                // The grant may have ended while the user read the question.
+                let answer = if !allowed {
+                    declined()
+                } else if control.session.holds(epoch, control.now_ms()) {
+                    rules::reply(&Answer::Allow { epoch })
+                } else {
+                    rules::reply(&rules::answer(
+                        &control.session,
+                        control.now_ms(),
+                        std::process::id(),
+                        &Request::Holds { epoch },
+                    ))
+                };
+                let _ = reply.send(answer);
+            });
+        }
+        answer => {
+            let _ = reply.send(rules::reply(&answer));
+        }
+    }
+}
+
+fn declined() -> Value {
+    gentle_core::screen::error("declined", "the user said no")
+}
+
+fn bring_forward(window: &mut Window, cx: &mut App) {
+    window.activate_window();
+    cx.activate(true);
+}
+
+/// Open an alert and call `answered` once with whether the user chose OK;
+/// Cancel, Esc and a click outside are no.
+fn ask(
+    window: &mut Window,
+    cx: &mut App,
+    text: [SharedString; 4],
+    danger: bool,
+    answered: impl Fn(bool, &mut Window, &mut App) + 'static,
+) {
+    let answered = Rc::new(answered);
+    let yes = Rc::new(Cell::new(false));
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let (on_ok, on_close, answered) = (yes.clone(), yes.clone(), answered.clone());
+        let [title, description, ok, cancel] = text.clone();
+        alert
+            .title(title)
+            .description(description)
+            .ok_text(ok)
+            .cancel_text(cancel)
+            .ok_variant(if danger {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Primary
+            })
+            .show_cancel(true)
+            .on_ok(move |_, _, _| {
+                on_ok.set(true);
+                true
+            })
+            .on_close(move |_, window, cx| answered(on_close.get(), window, cx))
+    });
+}
+
+fn ask_grant(
+    window: &mut Window,
+    cx: &mut App,
+    answered: impl Fn(bool, &mut Window, &mut App) + 'static,
+) {
+    let text = [
+        language::text(cx, "screen_desktop.grant.title").into(),
+        language::text(cx, "screen_desktop.grant.description").into(),
+        language::text(cx, "screen_desktop.grant.allow").into(),
+        language::text(cx, "screen_desktop.grant.deny").into(),
+    ];
+    ask(window, cx, text, false, answered);
+}
+
+fn confirm_risk(
+    window: &mut Window,
+    cx: &mut App,
+    risk: &Risk,
+    app: &str,
+    answered: impl Fn(bool, &mut Window, &mut App) + 'static,
+) {
+    let (sentence, label) = match risk {
+        Risk::Press { label, .. } => (
+            language::text(cx, "screen_desktop.risk.press"),
+            label.as_str(),
+        ),
+        Risk::DefaultButton { label } => (
+            language::text(cx, "screen_desktop.risk.default_button"),
+            label.as_str(),
+        ),
+        Risk::SendField { label } => (
+            language::text(cx, "screen_desktop.risk.send_field"),
+            label.as_str(),
+        ),
+        Risk::Unreadable => (language::text(cx, "screen_desktop.risk.unreadable"), ""),
     };
-    let _ = reply.send(answer);
+    let description = sentence.replace("{app}", app).replace("{label}", label);
+    let text = [
+        language::text(cx, "screen_desktop.risk.title").into(),
+        description.into(),
+        language::text(cx, "screen_desktop.risk.allow").into(),
+        language::text(cx, "screen_desktop.risk.deny").into(),
+    ];
+    ask(window, cx, text, true, answered);
 }
