@@ -709,8 +709,8 @@ impl Render for Workspace {
                                     .when(title_utilities && original_controls, |d| {
                                         d.children(self.render_devices_button(cx))
                                     })
-                                    // While an agent may drive the desktop: never
-                                    // hidden, Stop lives there.
+                                    // Whenever an agent may drive the desktop, even
+                                    // without title utilities: Stop lives there.
                                     .children(crate::features::screen_desktop::title_button(cx))
                                     .children(self.render_tray(cx))
                                     .when(title_utilities, |d| {

@@ -22,6 +22,9 @@ use crate::shared::{button::ActionButton, language, ui};
 /// How long the notice stays when control starts.
 const NOTICE_FOR: Duration = Duration::from_secs(10);
 
+/// The title-bar popover's id, also how the in-app browser knows it is open.
+const POPOVER: &str = "desktop-control";
+
 /// The id that keeps one notice and lets it be taken down.
 struct DesktopNotice;
 
@@ -61,19 +64,33 @@ pub(super) fn hide(cx: &mut App) {
     }
 }
 
+/// The grant ended: the title-bar button goes, and with it an open popover,
+/// which then never says it closed; say it for it.
+pub(super) fn ended(cx: &mut App) {
+    hide(cx);
+    if let Some(handle) = cx.global::<DesktopControl>().window {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                crate::features::browser::popover_open(POPOVER, false, window, cx);
+            });
+        });
+    }
+    cx.refresh_windows();
+}
+
 /// The title-bar button, while desktop control is on: a pulsing dot over a
 /// pointer that opens the panel.
 pub fn title_button(cx: &App) -> Option<AnyElement> {
     if !super::active(cx) {
         return None;
     }
-    let popover = Popover::new("desktop-control")
+    let popover = Popover::new(POPOVER)
         .anchor(Anchor::TopRight)
         .trigger(Trigger { open: false })
         .w(rems(380. / 16.))
         .p_0()
         .on_open_change(|open, window, cx| {
-            crate::features::browser::popover_open("desktop-control", *open, window, cx)
+            crate::features::browser::popover_open(POPOVER, *open, window, cx)
         })
         .content(|_, _, cx| {
             ui::popover_in(

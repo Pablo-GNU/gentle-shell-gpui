@@ -85,8 +85,7 @@ fn end(why: End, cx: &mut App) {
     cx.update_global::<DesktopControl, _>(|control, _| {
         control.session.end(why);
     });
-    notice::hide(cx);
-    cx.refresh_windows();
+    notice::ended(cx);
 }
 
 fn set_yolo(on: bool, cx: &mut App) {
@@ -115,8 +114,7 @@ fn tick(cx: &mut App) {
                     (control.session.is_active(now), control.session.yolo(now))
                 });
                 if !active {
-                    notice::hide(cx);
-                    cx.refresh_windows();
+                    notice::ended(cx);
                 }
                 let go_on = active || yolo;
                 cx.global_mut::<DesktopControl>().ticking = go_on;
