@@ -365,6 +365,15 @@ pub fn focus(w: &Window) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `w`'s app has the keyboard: the foreground window is its
+/// process's. A desktop shell's bars (seelen-ui, docks) list above every
+/// window without taking keys.
+pub fn focused(w: &Window) -> bool {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid != 0 && pid == w.pid
+}
+
 /// Click `count` times at `x`, `y` in the window.
 pub fn click(w: &Window, x: f64, y: f64, button: Button, count: u8) -> Result<(), String> {
     let (down, up) = match button {

@@ -133,7 +133,7 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     let go_on = || {
         if !still() {
             Err(STOPPED.to_string())
-        } else if !windows().is_ok_and(|now| reaches(&now, w, None)) {
+        } else if !windows().is_ok_and(|now| reaches(&now, w, None, native::focused(w))) {
             Err(COVERED.to_string())
         } else {
             Ok(())
@@ -193,7 +193,7 @@ fn in_front(w: &Window, op: &Op) -> Result<Window, Value> {
     };
     for attempt in 0..5 {
         let list = windows()?;
-        if reaches(&list, w, at)
+        if reaches(&list, w, at, at.is_none() && native::focused(w))
             && let Some(now) = list.into_iter().find(|n| n.id == w.id)
         {
             return Ok(now);

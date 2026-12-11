@@ -272,6 +272,23 @@ pub fn input_ready() -> Result<(), String> {
     }
 }
 
+/// Whether `w`'s app has the keyboard: the window manager's active window
+/// is `w` or another window of its process.
+pub fn focused(w: &Window) -> bool {
+    let Ok(d) = connect() else {
+        return false;
+    };
+    let (Ok(active), Ok(pid)) = (d.atom("_NET_ACTIVE_WINDOW"), d.atom("_NET_WM_PID")) else {
+        return false;
+    };
+    let first = |p: xproto::GetPropertyReply| p.value32().and_then(|mut v| v.next());
+    let Some(id) = d.property(d.root, active, AtomEnum::WINDOW).and_then(first) else {
+        return false;
+    };
+    u64::from(id) == w.id
+        || (w.pid != 0 && d.property(id, pid, AtomEnum::CARDINAL).and_then(first) == Some(w.pid))
+}
+
 /// Ask the window manager to activate `w`, and raise it.
 pub fn focus(w: &Window) -> Result<(), String> {
     let d = connect()?;

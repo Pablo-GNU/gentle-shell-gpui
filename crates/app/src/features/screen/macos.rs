@@ -164,6 +164,13 @@ pub fn app_id(w: &Window) -> Option<String> {
     Some(app.bundleIdentifier()?.to_string())
 }
 
+/// Whether `w`'s app has the keyboard: it is the active app.
+pub fn focused(w: &Window) -> bool {
+    use objc2_app_kit::NSRunningApplication;
+    NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid as i32)
+        .is_some_and(|app| app.isActive())
+}
+
 pub fn focus(w: &Window) -> Result<(), String> {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid as i32)

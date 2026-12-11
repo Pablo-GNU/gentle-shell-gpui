@@ -155,17 +155,18 @@ pub fn matches(w: &Window, app: Option<&str>, pid: Option<u32>) -> bool {
 
 /// Whether input for `target` would reach its app, judged from `windows`
 /// listed frontmost first after bringing it forward: the frontmost window
-/// at `at` (a point in `target`'s own coordinates) for a click or scroll,
-/// the frontmost window of all for keys and text. Another app's window
+/// at `at` (a point in `target`'s own coordinates) for a click or scroll;
+/// for keys and text, whether its app has the keyboard (`focused`), since
+/// a desktop shell's bars stay above every window without taking keys. Another app's window
 /// there (another app, or Gentle Shell asking the user something) means no.
-pub fn reaches(windows: &[Window], target: &Window, at: Option<(f64, f64)>) -> bool {
+pub fn reaches(windows: &[Window], target: &Window, at: Option<(f64, f64)>, focused: bool) -> bool {
     // Where the window is now: raising it may have moved it (restored from
     // minimized, placed by the window manager).
     let Some(target) = windows.iter().find(|w| w.id == target.id) else {
         return false;
     };
     let front = match at {
-        None => windows.first(),
+        None => return focused,
         Some((x, y)) => {
             let (x, y) = (target.x + x, target.y + y);
             windows
@@ -572,10 +573,13 @@ mod reach_tests {
         let dialog = win(2, 99, 200., 150., 100., 80.); // Gentle Shell, in front
         let list = [dialog, target.clone()];
         assert!(
-            !reaches(&list, &target, Some((150., 100.))),
+            !reaches(&list, &target, Some((150., 100.)), false),
             "under the dialog"
         );
-        assert!(reaches(&list, &target, Some((10., 10.))), "beside it");
+        assert!(
+            reaches(&list, &target, Some((10., 10.)), false),
+            "beside it"
+        );
     }
 
     #[test]
@@ -585,27 +589,31 @@ mod reach_tests {
         assert!(reaches(
             &[its_dialog.clone(), target.clone()],
             &target,
-            Some((60., 60.))
+            Some((60., 60.)),
+            false,
         ));
-        assert!(reaches(&[its_dialog, target.clone()], &target, None));
+        assert!(reaches(&[its_dialog, target.clone()], &target, None, true));
     }
 
     #[test]
-    fn keys_reach_the_target_only_when_its_app_is_in_front() {
+    fn keys_reach_the_target_only_when_its_app_has_the_keyboard_focus() {
         let target = win(1, 10, 0., 0., 400., 300.);
-        let other = win(2, 99, 500., 500., 10., 10.);
-        assert!(reaches(&[target.clone(), other.clone()], &target, None));
-        assert!(!reaches(&[other, target.clone()], &target, None));
+        // A desktop shell's bars stay above every window (seelen-ui, docks).
+        let bar = win(2, 99, 0., 0., 1920., 40.);
+        let list = [bar, target.clone()];
+        assert!(reaches(&list, &target, None, true));
+        assert!(!reaches(&list, &target, None, false));
     }
 
     #[test]
     fn a_target_no_longer_listed_or_a_point_outside_every_window_is_not_reached() {
         let target = win(1, 10, 0., 0., 100., 100.);
-        assert!(!reaches(&[], &target, None));
+        assert!(!reaches(&[], &target, None, true));
         assert!(!reaches(
             std::slice::from_ref(&target),
             &target,
-            Some((150., 50.))
+            Some((150., 50.)),
+            false,
         ));
     }
 }
@@ -638,7 +646,8 @@ mod reach_moved_tests {
         assert!(reaches(
             std::slice::from_ref(&now),
             &before,
-            Some((50., 50.))
+            Some((50., 50.)),
+            false,
         ));
     }
 }
