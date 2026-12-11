@@ -3957,8 +3957,8 @@
   "screen_desktop.risk.unreadable": "En {app}, el agente quiere actuar sobre algo que Gentle Shell no puede leer, así que no sabe si envía, paga o borra.",
   "screen_desktop.risk.allow": "Permitir",
   "screen_desktop.risk.deny": "No permitir",
-  "screen_desktop.pill.text": "El agente controla este equipo · {minutes} min",
-  "screen_desktop.pill.stop": "Parar",
-  "screen_desktop.pill.yolo_off": "Saltar confirmaciones 1 h",
-  "screen_desktop.pill.yolo_on": "Confirmaciones desactivadas · {minutes} min"
+  "screen_desktop.notice.text": "El agente controla este equipo · {minutes} min",
+  "screen_desktop.notice.stop": "Parar",
+  "screen_desktop.notice.yolo_off": "Saltar confirmaciones 1 h",
+  "screen_desktop.notice.yolo_on": "Confirmaciones desactivadas · {minutes} min"
 }

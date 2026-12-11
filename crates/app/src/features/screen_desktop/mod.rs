@@ -20,15 +20,15 @@ use serde_json::Value;
 
 use crate::shared::language;
 
-mod pill;
+mod notice;
 
 struct DesktopControl {
     session: Session,
     /// Times are milliseconds since this, so a clock change can't stretch
     /// a grant.
     started: Instant,
-    /// The pill window, while a grant is on.
-    pill: Option<AnyWindowHandle>,
+    /// The main window, where the notice shows while a grant is on.
+    window: Option<AnyWindowHandle>,
     /// Whether the once-a-second expiry check runs.
     ticking: bool,
 }
@@ -39,33 +39,27 @@ pub fn init(cx: &mut App) {
     cx.set_global(DesktopControl {
         session: Session::default(),
         started: Instant::now(),
-        pill: None,
+        window: None,
         ticking: false,
     });
 }
 
-/// Whether the pill is the only window left, so closing the main window
-/// still quits the app.
-pub fn only_pill_left(cx: &App) -> bool {
-    let pill = cx.global::<DesktopControl>().pill;
-    cx.windows().iter().all(|w| Some(*w) == pill)
-}
-
-fn grant(cx: &mut App) {
+fn grant(window: &mut Window, cx: &mut App) {
     cx.update_global::<DesktopControl, _>(|control, _| {
         let now = control.now_ms();
         control.session.grant(now);
+        control.window = Some(window.window_handle());
     });
-    pill::show(cx);
+    notice::show(window, cx);
     tick(cx);
 }
 
-/// End the grant at once (Stop, panic) and close the pill.
+/// End the grant at once (Stop, panic) and take the notice down.
 fn end(why: End, cx: &mut App) {
     cx.update_global::<DesktopControl, _>(|control, _| {
         control.session.end(why);
     });
-    pill::close(cx);
+    notice::hide(cx);
 }
 
 fn set_yolo(on: bool, cx: &mut App) {
@@ -77,7 +71,7 @@ fn set_yolo(on: bool, cx: &mut App) {
 }
 
 /// Check once a second whether the grant or yolo mode ran out, closing the
-/// pill when the grant did; it stops when neither is on.
+/// notice when the grant did; it stops when neither is on.
 fn tick(cx: &mut App) {
     if std::mem::replace(&mut cx.global_mut::<DesktopControl>().ticking, true) {
         return;
@@ -94,7 +88,7 @@ fn tick(cx: &mut App) {
                     (control.session.is_active(now), control.session.yolo(now))
                 });
                 if !active {
-                    pill::close(cx);
+                    notice::hide(cx);
                 }
                 let go_on = active || yolo;
                 cx.global_mut::<DesktopControl>().ticking = go_on;
@@ -155,7 +149,7 @@ fn decide(request: Request, reply: Sender<Value>, window: &mut Window, cx: &mut 
                     let _ = reply.send(declined());
                     return;
                 }
-                grant(cx);
+                grant(window, cx);
                 // Granted: the same input may still need its confirmation,
                 // asked once this dialog is gone.
                 let (request, reply) = (request.clone(), reply.clone());

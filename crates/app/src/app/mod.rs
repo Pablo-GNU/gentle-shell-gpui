@@ -171,9 +171,8 @@ pub fn run(
         // fixes them, so it runs again whenever the language changes.
         cx.observe_global::<language::InterfaceLanguage>(set_menus)
             .detach();
-        // The desktop-control pill alone doesn't keep the app open.
         cx.on_window_closed(|cx, _| {
-            if crate::features::screen_desktop::only_pill_left(cx) {
+            if cx.windows().is_empty() {
                 cx.quit();
             }
         })
