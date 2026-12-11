@@ -201,7 +201,7 @@ fn input_error(e: String) -> Value {
 fn authorize(w: &Window, op: &Op) -> Result<u64, Value> {
     let app = AppIdentity {
         pid: w.pid,
-        id: None,
+        id: native::app_id(w),
         name: w.app.clone(),
     };
     // Nothing reads the target yet, which counts as risky (fails closed).

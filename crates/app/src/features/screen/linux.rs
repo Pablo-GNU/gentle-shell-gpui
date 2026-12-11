@@ -321,6 +321,16 @@ pub fn scroll(w: &Window, x_: f64, y: f64, dy: f64) -> Result<(), String> {
     d.sync()
 }
 
+/// The id the desktop-control blocklist knows the window's app by: its
+/// executable's name. `None` when the window names no process.
+pub fn app_id(w: &Window) -> Option<String> {
+    if w.pid == 0 {
+        return None;
+    }
+    let exe = std::fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?;
+    Some(exe.file_name()?.to_string_lossy().into_owned())
+}
+
 pub fn type_text(_: &Window, text: &str) -> Result<(), String> {
     let d = connect()?;
     let keyboard = Keyboard::load(&d)?;
@@ -473,5 +483,35 @@ impl Keyboard {
             .change_keyboard_mapping(1, code, per, &vec![0; usize::from(per)])
             .map_err(x)?;
         d.sync()
+    }
+}
+
+#[cfg(test)]
+mod app_id_tests {
+    use super::*;
+
+    fn window(pid: u32) -> Window {
+        Window {
+            id: 1,
+            pid,
+            app: "x".into(),
+            title: String::new(),
+            x: 0.,
+            y: 0.,
+            width: 1.,
+            height: 1.,
+        }
+    }
+
+    #[test]
+    fn a_window_is_known_by_its_process_executable() {
+        let me = std::env::current_exe().unwrap();
+        let name = me.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(app_id(&window(std::process::id())), Some(name));
+    }
+
+    #[test]
+    fn a_window_without_a_process_has_no_id() {
+        assert_eq!(app_id(&window(0)), None);
     }
 }

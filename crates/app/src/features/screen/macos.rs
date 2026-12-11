@@ -155,6 +155,15 @@ pub fn input_ready() -> Result<(), String> {
     }
 }
 
+/// The id the desktop-control blocklist knows the window's app by: its
+/// bundle id (`com.apple.keychainaccess`). `None` for a process that has
+/// none (a command-line tool's window).
+pub fn app_id(w: &Window) -> Option<String> {
+    use objc2_app_kit::NSRunningApplication;
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid as i32)?;
+    Some(app.bundleIdentifier()?.to_string())
+}
+
 pub fn focus(w: &Window) -> Result<(), String> {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid as i32)

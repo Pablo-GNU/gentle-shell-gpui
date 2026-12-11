@@ -145,6 +145,12 @@ fn bounds(hwnd: HWND) -> Option<RECT> {
 }
 
 /// The process's executable name without `.exe`.
+/// The id the desktop-control blocklist knows the window's app by: its
+/// executable's stem (`consent`, `KeePassXC`).
+pub fn app_id(w: &Window) -> Option<String> {
+    app_name(w.pid)
+}
+
 fn app_name(pid: u32) -> Option<String> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = [0u16; 1024];
