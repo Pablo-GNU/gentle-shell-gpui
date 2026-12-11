@@ -5,10 +5,10 @@
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Once;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gentle_core::screen::{Button, Chord, Key, Window};
-use gentle_core::screen_risk::{Element, Focus, Role};
+use gentle_core::screen_risk::{Element, Focus, Role, windows::refine_container};
 use image::RgbaImage;
 use windows::Win32::Foundation::{
     CloseHandle, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, STILL_ACTIVE,
@@ -32,7 +32,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
     UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_ComboBoxControlTypeId,
     UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
@@ -60,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_YVIRTUALSCREEN, STATE_SYSTEM_DEFAULT, SW_RESTORE, SetForegroundWindow, ShowWindow,
     WS_EX_TOOLWINDOW, WindowFromPoint,
 };
-use windows::core::{BOOL, HRESULT, Interface, PWSTR};
+use windows::core::{BOOL, GUID, HRESULT, Interface, PWSTR};
 
 /// The whole screen as a window: where `--screen` points live (the primary
 /// monitor's pixels, as the whole-screen capture).
@@ -109,48 +109,125 @@ pub fn window_at(x: f64, y: f64) -> Result<Window, String> {
     })
 }
 
-/// The accessibility element under `x`, `y` (screen pixels) and up to eight
-/// same-process ancestors, nearest first. `None` when it can't be read,
-/// which asks the user (fails closed).
+/// The accessibility element under `x`, `y` (screen pixels) and its
+/// same-process ancestors, nearest first. Refine a container hit only when
+/// Raw View identifies one concrete control. `None` asks the user.
 pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
     dpi_aware();
     let point = POINT {
         x: x as i32,
         y: y as i32,
     };
-    with_automation(|automation| {
+    // The newer class supports the timeout interface needed for Raw View.
+    with_automation(&CUIAutomation8, |automation, bounded| {
         // SAFETY: the client is live in this thread's COM apartment.
-        let mut current = unsafe { automation.ElementFromPoint(point) }.ok()?;
-        if !belongs_to(&current, w.pid)? {
+        let hit = unsafe { automation.ElementFromPoint(point) }.ok()?;
+        if !belongs_to(&hit, w.pid)? {
             return None;
         }
         // SAFETY: the client is live in this thread's COM apartment.
         let walker = unsafe { automation.ControlViewWalker() }.ok()?;
-        let mut chain = vec![read_element(&current)?];
+        let mut chain = vec![read_element(&hit)?.0];
+        let mut current = hit.clone();
+        let mut complete = false;
         for _ in 0..8 {
             let Some(parent) = parent_element(&walker, &current).ok()? else {
+                complete = true;
                 break;
             };
             if !belongs_to(&parent, w.pid)? {
+                complete = true;
                 break;
             }
-            chain.push(read_element(&parent)?);
+            chain.push(read_element(&parent)?.0);
             current = parent;
         }
-        Some(chain)
+        if chain[0].role != Role::Container {
+            return Some(chain);
+        }
+        if !bounded || !complete {
+            return None;
+        }
+        refine_at(automation, hit, chain, point, w.pid)
     })
+}
+
+fn refine_at(
+    automation: &IUIAutomation,
+    hit: IUIAutomationElement,
+    chain: Vec<Element>,
+    point: POINT,
+    pid: u32,
+) -> Option<Vec<Element>> {
+    // Do not continue a slow search between UIA reads, and discard a result
+    // arriving late. Synchronous UIA calls also have the client's timeouts.
+    let started = Instant::now();
+    let within_budget = || (started.elapsed() < Duration::from_millis(250)).then_some(());
+    // SAFETY: client, walker and elements live in this thread's COM apartment.
+    unsafe {
+        let walker = automation.RawViewWalker().ok()?;
+        let chain = refine_container(
+            hit,
+            chain,
+            [point.x, point.y],
+            |parent, previous| {
+                within_budget()?;
+                optional_interface(|out| match previous {
+                    None => (walker.vtable().GetFirstChildElement)(
+                        walker.as_raw(),
+                        parent.as_raw(),
+                        out,
+                    ),
+                    Some(sibling) => (walker.vtable().GetNextSiblingElement)(
+                        walker.as_raw(),
+                        sibling.as_raw(),
+                        out,
+                    ),
+                })
+                .ok()
+            },
+            |element| {
+                within_budget()?;
+                if element.CurrentIsOffscreen().ok()?.as_bool() {
+                    return Some(None);
+                }
+                within_budget()?;
+                let rect = element.CurrentBoundingRectangle().ok()?;
+                Some(Some([rect.left, rect.top, rect.right, rect.bottom]))
+            },
+            |element| {
+                within_budget()?;
+                if !belongs_to(element, pid)? {
+                    return None;
+                }
+                within_budget()?;
+                let (read, control_type) = read_element(element)?;
+                within_budget()?;
+                // Document maps to TextField for ordinary risk rules, but
+                // it does not identify a concrete input at this point.
+                let concrete = matches!(
+                    read.role,
+                    Role::Button | Role::MenuItem | Role::Link | Role::TextField
+                ) && control_type != UIA_DocumentControlTypeId
+                    && element.CurrentIsControlElement().ok()?.as_bool();
+                Some((read, concrete))
+            },
+        )?;
+        within_budget()?;
+        Some(chain)
+    }
 }
 
 /// `w`'s app's focused element and whether it is the default button.
 /// `None` when it can't be read (asks the user).
 pub fn focused_in(w: &Window) -> Option<Focus> {
-    with_automation(|automation| {
+    with_automation(&CUIAutomation, |automation, _| {
         // SAFETY: the client is live in this thread's COM apartment.
         let current = unsafe { automation.GetFocusedElement() }.ok()?;
         if !belongs_to(&current, w.pid)? {
             return None;
         }
-        let element = read_element(&current)?;
+        let (element, _) = read_element(&current)?;
         let legacy = current_pattern::<IUIAutomationLegacyIAccessiblePattern>(
             &current,
             UIA_LegacyIAccessiblePatternId,
@@ -195,7 +272,7 @@ fn belongs_to(element: &IUIAutomationElement, pid: u32) -> Option<bool> {
     Some(owner != 0 && owner == pid)
 }
 
-fn read_element(element: &IUIAutomationElement) -> Option<Element> {
+fn read_element(element: &IUIAutomationElement) -> Option<(Element, UIA_CONTROLTYPE_ID)> {
     // SAFETY: the element is live in this thread's COM apartment.
     let (control_type, name, help) = unsafe {
         (
@@ -221,10 +298,13 @@ fn read_element(element: &IUIAutomationElement) -> Option<Element> {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    Some(Element {
-        role: role(control_type.0),
-        label,
-    })
+    Some((
+        Element {
+            role: role(control_type.0),
+            label,
+        },
+        control_type,
+    ))
 }
 
 fn parent_element(
@@ -264,7 +344,10 @@ unsafe fn optional_interface<T: Interface>(
     Ok((!raw.is_null()).then(|| unsafe { T::from_raw(raw) }))
 }
 
-fn with_automation<T>(read: impl FnOnce(&IUIAutomation) -> Option<T>) -> Option<T> {
+fn with_automation<T>(
+    class: &GUID,
+    read: impl FnOnce(&IUIAutomation, bool) -> Option<T>,
+) -> Option<T> {
     // SAFETY: this initializes COM on the calling thread only.
     let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let _apartment = if status == RPC_E_CHANGED_MODE {
@@ -275,17 +358,22 @@ fn with_automation<T>(read: impl FnOnce(&IUIAutomation) -> Option<T>) -> Option<
     };
     // SAFETY: COM is initialized on this thread and the class is not aggregated.
     let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        unsafe { CoCreateInstance(class, None, CLSCTX_INPROC_SERVER) }.ok()?;
     // A hung or paused app can't stall the read for UIA's default seconds:
     // past half a second it fails, which counts as unreadable (asks).
-    if let Ok(bounded) = automation.cast::<IUIAutomation2>() {
+    let bounded = if let Ok(client) = automation.cast::<IUIAutomation2>() {
         // SAFETY: the client is live in this thread's COM apartment.
-        unsafe {
-            let _ = bounded.SetConnectionTimeout(500);
-            let _ = bounded.SetTransactionTimeout(500);
-        }
-    }
-    read(&automation)
+        let (connection, transaction) = unsafe {
+            (
+                client.SetConnectionTimeout(500),
+                client.SetTransactionTimeout(500),
+            )
+        };
+        connection.is_ok() && transaction.is_ok()
+    } else {
+        false
+    };
+    read(&automation, bounded)
 }
 
 struct ComApartment;
