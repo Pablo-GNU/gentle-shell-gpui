@@ -21,7 +21,7 @@ pub fn refine_container<N>(
         return None;
     }
     let mut path = Vec::new();
-    let mut concrete = false;
+    let mut resolved = false;
     let mut remaining = MAX_CHILDREN;
     loop {
         let mut hit = None;
@@ -44,21 +44,19 @@ pub fn refine_container<N>(
             return None;
         }
         let (element, known) = read_hit(&child)?;
-        concrete = known && !element.label.is_empty();
-        // Once a risky control is identified, a deeper unreadable child
-        // must not erase the reason to ask.
-        let risky = risky_click(std::slice::from_ref(&element)).is_some();
-        path.push(element);
-        if risky {
-            concrete = true;
+        resolved = known && !element.label.is_empty();
+        // Keep the hit first: a text child can name an otherwise unnamed
+        // button. Stop before a deeper read can erase a detected risk.
+        path.insert(0, element);
+        if risky_click(&path).is_some() {
+            resolved = true;
             break;
         }
         root = child;
     }
-    if !concrete {
+    if !resolved {
         return None;
     }
-    path.reverse();
     path.extend(original);
 
     Some(path)
@@ -239,6 +237,23 @@ mod tests {
             Some(Risk::Press {
                 role: Role::Button,
                 label: "Send".into()
+            })
+        );
+    }
+
+    #[test]
+    fn raw_text_inside_an_unnamed_send_button_keeps_the_risk() {
+        let nodes = [
+            node(Role::Container, "", &[1]),
+            node(Role::Button, "", &[2]),
+            node(Role::Other, "Send", &[]),
+        ];
+        let chain = resolve(&nodes, &[], None).unwrap_or_else(|| vec![nodes[0].element()]);
+        assert_eq!(
+            risk(Some(&chain)),
+            Some(Risk::Press {
+                role: Role::Button,
+                label: "Send".into(),
             })
         );
     }
