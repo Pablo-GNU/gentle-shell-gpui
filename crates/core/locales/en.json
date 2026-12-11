@@ -3956,5 +3956,9 @@
   "screen_desktop.risk.send_field": "In {app}, the agent wants to press Return in “{label}”, which may send it.",
   "screen_desktop.risk.unreadable": "In {app}, the agent wants to act on something Gentle Shell can't read, so it can't tell whether it sends, pays or deletes.",
   "screen_desktop.risk.allow": "Allow",
-  "screen_desktop.risk.deny": "Don't allow"
+  "screen_desktop.risk.deny": "Don't allow",
+  "screen_desktop.pill.text": "The agent is controlling this computer · {minutes} min",
+  "screen_desktop.pill.stop": "Stop",
+  "screen_desktop.pill.yolo_off": "Skip confirmations for 1 h",
+  "screen_desktop.pill.yolo_on": "Confirmations off · {minutes} min"
 }

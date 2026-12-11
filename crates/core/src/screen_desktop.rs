@@ -652,3 +652,23 @@ mod type_tests {
         assert!(type_pieces("").is_empty());
     }
 }
+
+/// Whole minutes left until `ends_at` at `now_ms`, as the pill shows them:
+/// rounded up, so the last seconds read 1 and an end already past reads 0.
+pub fn minutes_left(ends_at: u64, now_ms: u64) -> u64 {
+    ends_at.saturating_sub(now_ms).div_ceil(60_000)
+}
+
+#[cfg(test)]
+mod minutes_tests {
+    use super::*;
+
+    #[test]
+    fn minutes_left_round_up_and_stop_at_zero() {
+        assert_eq!(minutes_left(SESSION_MS, 0), 30);
+        assert_eq!(minutes_left(SESSION_MS, 1), 30);
+        assert_eq!(minutes_left(60_000, 59_999), 1);
+        assert_eq!(minutes_left(60_000, 60_000), 0);
+        assert_eq!(minutes_left(60_000, 90_000), 0);
+    }
+}

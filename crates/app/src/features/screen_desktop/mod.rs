@@ -11,20 +11,26 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use gentle_core::screen_desktop::{self as rules, Answer, Request, Session};
+use gentle_core::screen_desktop::{self as rules, Answer, End, Request, Session};
 use gentle_core::screen_risk::Risk;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
-use gpui_kit::{App, BorrowAppContext as _, Global, SharedString, Window};
+use gpui_kit::{AnyWindowHandle, App, BorrowAppContext as _, Global, SharedString, Window};
 use serde_json::Value;
 
 use crate::shared::language;
+
+mod pill;
 
 struct DesktopControl {
     session: Session,
     /// Times are milliseconds since this, so a clock change can't stretch
     /// a grant.
     started: Instant,
+    /// The pill window, while a grant is on.
+    pill: Option<AnyWindowHandle>,
+    /// Whether the once-a-second expiry check runs.
+    ticking: bool,
 }
 
 impl Global for DesktopControl {}
@@ -33,7 +39,73 @@ pub fn init(cx: &mut App) {
     cx.set_global(DesktopControl {
         session: Session::default(),
         started: Instant::now(),
+        pill: None,
+        ticking: false,
     });
+}
+
+/// Whether the pill is the only window left, so closing the main window
+/// still quits the app.
+pub fn only_pill_left(cx: &App) -> bool {
+    let pill = cx.global::<DesktopControl>().pill;
+    cx.windows().iter().all(|w| Some(*w) == pill)
+}
+
+fn grant(cx: &mut App) {
+    cx.update_global::<DesktopControl, _>(|control, _| {
+        let now = control.now_ms();
+        control.session.grant(now);
+    });
+    pill::show(cx);
+    tick(cx);
+}
+
+/// End the grant at once (Stop, panic) and close the pill.
+fn end(why: End, cx: &mut App) {
+    cx.update_global::<DesktopControl, _>(|control, _| {
+        control.session.end(why);
+    });
+    pill::close(cx);
+}
+
+fn set_yolo(on: bool, cx: &mut App) {
+    cx.update_global::<DesktopControl, _>(|control, _| {
+        let now = control.now_ms();
+        control.session.set_yolo(on, now);
+    });
+    tick(cx);
+}
+
+/// Check once a second whether the grant or yolo mode ran out, closing the
+/// pill when the grant did; it stops when neither is on.
+fn tick(cx: &mut App) {
+    if std::mem::replace(&mut cx.global_mut::<DesktopControl>().ticking, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+            let go_on = cx.update(|cx| {
+                let (active, yolo) = cx.update_global::<DesktopControl, _>(|control, _| {
+                    let now = control.now_ms();
+                    control.session.expire(now);
+                    (control.session.is_active(now), control.session.yolo(now))
+                });
+                if !active {
+                    pill::close(cx);
+                }
+                let go_on = active || yolo;
+                cx.global_mut::<DesktopControl>().ticking = go_on;
+                go_on
+            });
+            if !go_on {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 impl DesktopControl {
@@ -83,10 +155,7 @@ fn decide(request: Request, reply: Sender<Value>, window: &mut Window, cx: &mut 
                     let _ = reply.send(declined());
                     return;
                 }
-                cx.update_global::<DesktopControl, _>(|control, _| {
-                    let now = control.now_ms();
-                    control.session.grant(now);
-                });
+                grant(cx);
                 // Granted: the same input may still need its confirmation.
                 decide(request.clone(), reply.clone(), window, cx);
             });
