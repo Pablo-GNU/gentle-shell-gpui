@@ -5,26 +5,31 @@
 //! ([`request`]) and any failure to ask is a refusal. The rules are
 //! `gentle_core::screen_desktop`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use gentle_core::screen_desktop::{self as rules, Request, Session};
 use gpui_kit::{App, Global};
 
-#[derive(Default)]
 struct DesktopControl {
     session: Session,
+    /// Times are milliseconds since this, so a clock change can't stretch
+    /// a grant.
+    started: Instant,
 }
 
 impl Global for DesktopControl {}
 
 pub fn init(cx: &mut App) {
-    cx.set_global(DesktopControl::default());
+    cx.set_global(DesktopControl {
+        session: Session::default(),
+        started: Instant::now(),
+    });
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+impl DesktopControl {
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
 }
 
 /// Answer one `gentle-screen` request. A risky input waits for a
@@ -37,10 +42,10 @@ pub fn request(
 ) {
     let answer = match serde_json::from_value::<Request>(request) {
         Ok(request) => {
-            let session = &cx.global::<DesktopControl>().session;
+            let control = cx.global::<DesktopControl>();
             rules::reply(&rules::answer(
-                session,
-                now_ms(),
+                &control.session,
+                control.now_ms(),
                 std::process::id(),
                 &request,
             ))

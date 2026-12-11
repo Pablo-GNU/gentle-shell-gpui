@@ -214,6 +214,29 @@ pub fn reply(answer: &Answer) -> serde_json::Value {
     }
 }
 
+/// How many characters desktop-control typing sends between grant checks.
+pub const TYPE_PIECE: usize = 16;
+
+/// `text` in the pieces desktop-control typing sends, checking the grant
+/// before each: at most [`TYPE_PIECE`] characters, and each newline ends
+/// one (Return may send, so Stop must land before the next line).
+pub fn type_pieces(text: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let (mut start, mut count) = (0, 0);
+    for (at, c) in text.char_indices() {
+        count += 1;
+        let end = at + c.len_utf8();
+        if c == '\n' || count == TYPE_PIECE {
+            pieces.push(&text[start..end]);
+            (start, count) = (end, 0);
+        }
+    }
+    if start < text.len() {
+        pieces.push(&text[start..]);
+    }
+    pieces
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,5 +604,30 @@ mod protocol_tests {
             }),
             json!({"error": {"kind": "blocked", "message": "no"}})
         );
+    }
+}
+
+#[cfg(test)]
+mod type_tests {
+    use super::*;
+
+    #[test]
+    fn typing_is_cut_into_short_pieces_ending_at_each_newline() {
+        assert_eq!(type_pieces("hi"), ["hi"]);
+        assert_eq!(type_pieces("one\ntwo\n"), ["one\n", "two\n"]);
+        let long = "a".repeat(TYPE_PIECE * 2 + 3);
+        let pieces = type_pieces(&long);
+        assert_eq!(
+            pieces.iter().map(|p| p.chars().count()).collect::<Vec<_>>(),
+            [TYPE_PIECE, TYPE_PIECE, 3]
+        );
+        assert_eq!(pieces.concat(), long);
+    }
+
+    #[test]
+    fn pieces_never_split_a_character_and_keep_every_one() {
+        let text = "ñandú 🦀 ".repeat(5);
+        assert_eq!(type_pieces(&text).concat(), text);
+        assert!(type_pieces("").is_empty());
     }
 }

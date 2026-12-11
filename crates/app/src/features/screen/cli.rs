@@ -9,6 +9,7 @@ use gentle_core::screen::{
     Op, Window, error, matches, may_drive, ok, parse_args, parse_keys, pick,
 };
 use gentle_core::screen_blocklist::AppIdentity;
+use gentle_core::screen_desktop::type_pieces;
 use gentle_core::screen_risk::op_risk;
 use serde_json::{Value, json};
 
@@ -118,8 +119,11 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         Some(authorize(w, &op)?)
     };
     // Stop, panic or the timeout cut input under way.
-    let still =
-        || epoch.is_none_or(|epoch| ask_app(&json!({ "op": "holds", "epoch": epoch })).is_ok());
+    let still = || {
+        epoch.is_none_or(|epoch| {
+            ask_app(&json!({ "op": "holds", "epoch": epoch }), HOLDS_WAIT).is_ok()
+        })
+    };
     if !still() {
         return Err(stopped());
     }
@@ -135,6 +139,16 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         } => {
             inside(w, x, y)?;
             native::click(w, x, y, button, count)
+        }
+        // Under a grant, typing goes in short pieces so Stop cuts it.
+        Op::Type { text, .. } if epoch.is_some() => {
+            type_pieces(&text).into_iter().try_for_each(|piece| {
+                if still() {
+                    native::type_text(w, piece)
+                } else {
+                    Err(STOPPED.into())
+                }
+            })
         }
         Op::Type { text, .. } => native::type_text(w, &text),
         Op::Key { keys, .. } => parse_keys(&keys)
@@ -155,13 +169,7 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         }
         _ => Ok(()),
     };
-    done.map_err(|e| {
-        if e == STOPPED {
-            stopped()
-        } else {
-            error("failed", e)
-        }
-    })?;
+    done.map_err(input_error)?;
     // Let the app react before the agent looks again.
     std::thread::sleep(Duration::from_millis(200));
     Ok(ok(json!({ "done": true })))
@@ -169,11 +177,23 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
 
 const STOPPED: &str = "desktop control ended";
 
+/// How long a grant check between pieces of input may wait for the app.
+const HOLDS_WAIT: Duration = Duration::from_secs(2);
+
 fn stopped() -> Value {
     error(
         "stopped",
         "desktop control ended (Stop, panic or timeout) before this input finished; ask the user to grant it again",
     )
+}
+
+/// An input that failed: cut by the end of the grant, or by the OS.
+fn input_error(e: String) -> Value {
+    if e == STOPPED {
+        stopped()
+    } else {
+        error("failed", e)
+    }
 }
 
 /// Ask the running app to let input reach `w`, one of the user's apps;
@@ -186,28 +206,32 @@ fn authorize(w: &Window, op: &Op) -> Result<u64, Value> {
     };
     // Nothing reads the target yet, which counts as risky (fails closed).
     let risk = op_risk(op, None, None);
-    let answer = match ask_app(&json!({ "op": "authorize", "app": app, "risk": risk })) {
-        Err(answer) if answer["error"]["kind"] != "not_granted" => return Err(answer),
-        Err(_) => {
-            return Err(error(
-                "not_allowed",
-                format!(
-                    "{} wasn't started by `gentle-screen launch`; input only reaches apps it launched, never one you're using, unless the user turns desktop control on in the Gentle Shell app",
-                    w.app
-                ),
-            ));
-        }
-        Ok(answer) => answer,
-    };
-    answer["ok"]["epoch"]
-        .as_u64()
-        .ok_or_else(|| error("failed", "the Gentle Shell app gave no grant"))
+    let request = json!({ "op": "authorize", "app": app, "risk": risk });
+    let wait = crate::platform::instance::SCREEN_WAIT + Duration::from_secs(5);
+    granted(ask_app(&request, wait), &w.app)
+}
+
+/// The grant's epoch in the app's `answer` about `app`. No grant (or no
+/// app to ask) keeps the launched-apps rule's `not_allowed`; any other
+/// refusal is passed on as the app gave it.
+fn granted(answer: Result<Value, Value>, app: &str) -> Result<u64, Value> {
+    match answer {
+        Err(answer) if answer["error"]["kind"] != "not_granted" => Err(answer),
+        Err(_) => Err(error(
+            "not_allowed",
+            format!(
+                "{app} wasn't started by `gentle-screen launch`; input only reaches apps it launched, never one you're using, unless the user turns desktop control on in the Gentle Shell app"
+            ),
+        )),
+        Ok(answer) => answer["ok"]["epoch"]
+            .as_u64()
+            .ok_or_else(|| error("failed", "the Gentle Shell app gave no grant")),
+    }
 }
 
 /// One desktop-control request to the running app; an app that can't be
 /// reached refuses like one with no grant.
-fn ask_app(request: &Value) -> Result<Value, Value> {
-    let wait = crate::platform::instance::SCREEN_WAIT + Duration::from_secs(5);
+fn ask_app(request: &Value, wait: Duration) -> Result<Value, Value> {
     match crate::platform::instance::screen(request, wait) {
         Ok(answer) if answer.get("ok").is_some() => Ok(answer),
         Ok(answer) => Err(answer),
@@ -372,5 +396,50 @@ impl Launched {
 
     fn allows(&self, pid: u32) -> bool {
         may_drive(pid, &self.pids, native::parent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_grant_or_no_app_keeps_the_launched_apps_refusal() {
+        for answer in [
+            error("not_granted", "desktop control is off"),
+            error("not_granted", "the Gentle Shell app isn't running"),
+        ] {
+            let refused = granted(Err(answer), "Firefox").unwrap_err();
+            assert_eq!(refused["error"]["kind"], "not_allowed");
+            let message = refused["error"]["message"].as_str().unwrap();
+            assert!(
+                message.starts_with("Firefox wasn't started by `gentle-screen launch`"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_refusals_pass_through_as_the_app_gave_them() {
+        for kind in ["blocked", "declined", "stopped", "closed", "bad_request"] {
+            let answer = error(kind, "why");
+            assert_eq!(granted(Err(answer.clone()), "Firefox"), Err(answer));
+        }
+    }
+
+    #[test]
+    fn a_grant_gives_its_epoch_and_a_malformed_one_fails() {
+        assert_eq!(granted(Ok(ok(json!({ "epoch": 3 }))), "Firefox"), Ok(3));
+        let refused = granted(Ok(ok(json!({}))), "Firefox").unwrap_err();
+        assert_eq!(refused["error"]["kind"], "failed");
+    }
+
+    #[test]
+    fn input_cut_by_the_end_of_the_grant_reads_as_stopped() {
+        assert_eq!(input_error(STOPPED.into())["error"]["kind"], "stopped");
+        assert_eq!(
+            input_error("XTEST failed".into()),
+            error("failed", "XTEST failed")
+        );
     }
 }
