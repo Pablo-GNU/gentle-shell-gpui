@@ -6,11 +6,11 @@
 //! app the agent runs in (Gentle Shell), which macOS asks about once.
 
 use core_foundation::array::CFArray;
-use core_foundation::base::{CFType, TCFType};
+use core_foundation::base::{CFType, CFTypeID, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
-use core_foundation::string::CFString;
+use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
     ScrollEventUnit,
@@ -23,10 +23,35 @@ use core_graphics::window::{
     kCGWindowName, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 use gentle_core::screen::{Button, Chord, Key, Window};
+use gentle_core::screen_risk::{Element, Focus, Role};
+use std::ptr;
+
+// AXUIElementRef is an opaque Core Foundation reference; check its type ID
+// before passing a dynamically typed attribute value back to an AX function.
+type AXUIElementRef = CFTypeRef;
+type AXError = i32;
+const AX_SUCCESS: AXError = 0;
+const AX_ATTRIBUTE_UNSUPPORTED: AXError = -25205;
+const AX_NO_VALUE: AXError = -25212;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    fn AXUIElementGetTypeID() -> CFTypeID;
+    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout: f32) -> AXError;
+    fn AXUIElementCopyElementAtPosition(
+        application: AXUIElementRef,
+        x: f32,
+        y: f32,
+        element: *mut AXUIElementRef,
+    ) -> AXError;
+    fn AXUIElementCopyAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> AXError;
+    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
 }
 
 /// On-screen app windows (layer 0), frontmost first, as the window server
@@ -41,14 +66,152 @@ pub fn windows() -> Result<Vec<Window>, String> {
 /// The accessibility element under `x`, `y` (a point of the screen, in
 /// input units) and its ancestors, nearest first, when it belongs to `w`'s
 /// process. `None` when it can't be read, which asks the user (fails closed).
-pub fn element_at(_w: &Window, _x: f64, _y: f64) -> Option<Vec<gentle_core::screen_risk::Element>> {
-    None
+pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
+    let (x, y) = (x as f32, y as f32);
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let (app, pid) = ax_app(w)?;
+    let mut hit = ptr::null();
+    // SAFETY: app is a live application element, and hit is a writable out pointer.
+    let status = unsafe { AXUIElementCopyElementAtPosition(app.as_CFTypeRef(), x, y, &mut hit) };
+    if status != AX_SUCCESS || hit.is_null() {
+        return None;
+    }
+    // SAFETY: Copy returned a non-null owned reference on success.
+    let mut element = unsafe { CFType::wrap_under_create_rule(hit) };
+    let mut chain = Vec::new();
+    const MAX_PARENTS: usize = 8;
+    for depth in 0..=MAX_PARENTS {
+        ax_check(&element, pid)?;
+        chain.push(ax_element(&element)?);
+        if depth == MAX_PARENTS {
+            break;
+        }
+        let Some(parent) = ax_attribute(&element, "AXParent")? else {
+            break;
+        };
+        element = parent;
+    }
+    Some(chain)
 }
 
 /// `w`'s app's focused element and its window's default button, when the
 /// focus is in `w`'s process. `None` when it can't be read (asks the user).
-pub fn focused_in(_w: &Window) -> Option<gentle_core::screen_risk::Focus> {
-    None
+pub fn focused_in(w: &Window) -> Option<Focus> {
+    let (app, pid) = ax_app(w)?;
+    let focused = ax_attribute(&app, "AXFocusedUIElement")??;
+    ax_check(&focused, pid)?;
+    let window = ax_attribute(&focused, "AXWindow")??;
+    ax_check(&window, pid)?;
+    let (is_default_button, default_button) =
+        if let Some(button) = ax_attribute(&window, "AXDefaultButton")? {
+            ax_check(&button, pid)?;
+            // CFType equality uses CFEqual, not pointer identity.
+            (focused == button, Some(ax_element(&button)?))
+        } else {
+            (false, None)
+        };
+    Some(Focus {
+        element: ax_element(&focused)?,
+        is_default_button,
+        default_button,
+    })
+}
+
+fn ax_app(w: &Window) -> Option<(CFType, i32)> {
+    let pid = i32::try_from(w.pid).ok()?;
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Create accepts a process identifier by value.
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    if app.is_null() {
+        return None;
+    }
+    // SAFETY: Create returned a non-null owned reference.
+    let app = unsafe { CFType::wrap_under_create_rule(app) };
+    ax_check(&app, pid)?;
+    Some((app, pid))
+}
+
+fn ax_check(element: &CFType, pid: i32) -> Option<()> {
+    // SAFETY: GetTypeID takes no arguments and returns a CF type ID.
+    if element.type_of() != unsafe { AXUIElementGetTypeID() } {
+        return None;
+    }
+    let mut owner = 0;
+    // SAFETY: the type check established a live AX element; owner is writable.
+    if unsafe { AXUIElementGetPid(element.as_CFTypeRef(), &mut owner) } != AX_SUCCESS
+        || owner != pid
+    {
+        return None;
+    }
+    // A non-global messaging timeout applies only to the object it is set on.
+    // SAFETY: element is a live AX element and 0.5 is a positive timeout in seconds.
+    (unsafe { AXUIElementSetMessagingTimeout(element.as_CFTypeRef(), 0.5) } == AX_SUCCESS)
+        .then_some(())
+}
+
+/// The outer option fails the whole read on errors; the inner option allows
+/// attributes that are absent by design (e.g. no default button).
+fn ax_attribute(element: &CFType, attribute: &str) -> Option<Option<CFType>> {
+    let attribute = CFString::new(attribute);
+    let mut value = ptr::null();
+    // SAFETY: callers pass a checked AX element, attribute is live, and value is writable.
+    let status = unsafe {
+        AXUIElementCopyAttributeValue(
+            element.as_CFTypeRef(),
+            attribute.as_concrete_TypeRef(),
+            &mut value,
+        )
+    };
+    match status {
+        // SAFETY: Copy returned a non-null owned reference on success.
+        AX_SUCCESS if !value.is_null() => {
+            Some(Some(unsafe { CFType::wrap_under_create_rule(value) }))
+        }
+        AX_ATTRIBUTE_UNSUPPORTED | AX_NO_VALUE => Some(None),
+        _ => None,
+    }
+}
+
+fn ax_element(element: &CFType) -> Option<Element> {
+    let ax_role = ax_attribute(element, "AXRole")??.downcast_into::<CFString>()?;
+    let mut label = String::new();
+    for attribute in ["AXTitle", "AXDescription", "AXValue"] {
+        let Some(value) = ax_attribute(element, attribute)? else {
+            continue;
+        };
+        let Some(text) = value.downcast_into::<CFString>() else {
+            if attribute == "AXValue" {
+                continue;
+            }
+            return None;
+        };
+        let text = text.to_string();
+        let text = text.trim();
+        if !text.is_empty() {
+            if !label.is_empty() {
+                label.push(' ');
+            }
+            label.push_str(text);
+        }
+    }
+    Some(Element {
+        role: role(&ax_role.to_string()),
+        label,
+    })
+}
+
+fn role(ax_role: &str) -> Role {
+    match ax_role {
+        "AXButton" | "AXMenuButton" => Role::Button,
+        "AXMenuItem" | "AXMenuBarItem" => Role::MenuItem,
+        "AXLink" => Role::Link,
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" => Role::TextField,
+        _ => Role::Other,
+    }
 }
 
 /// The whole screen as a window: where `--screen` points live, in points.
@@ -431,4 +594,27 @@ fn keycode(key: Key) -> Option<u16> {
             _ => return None,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Role, role};
+
+    #[test]
+    fn maps_accessibility_roles_for_risk_assessment() {
+        for (ax_role, expected) in [
+            ("AXButton", Role::Button),
+            ("AXMenuButton", Role::Button),
+            ("AXMenuItem", Role::MenuItem),
+            ("AXMenuBarItem", Role::MenuItem),
+            ("AXLink", Role::Link),
+            ("AXTextField", Role::TextField),
+            ("AXTextArea", Role::TextField),
+            ("AXComboBox", Role::TextField),
+            ("AXSearchField", Role::TextField),
+            ("AXStaticText", Role::Other),
+        ] {
+            assert_eq!(role(ax_role), expected, "{ax_role}");
+        }
+    }
 }
