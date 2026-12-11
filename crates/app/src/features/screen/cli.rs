@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use gentle_core::screen::{
     Op, Window, error, matches, may_drive, ok, parse_args, parse_keys, pick,
 };
+use gentle_core::screen_blocklist::AppIdentity;
+use gentle_core::screen_risk::op_risk;
 use serde_json::{Value, json};
 
 use super::native;
@@ -99,7 +101,8 @@ fn describe(w: &Window, launched: &Launched) -> Value {
     })
 }
 
-/// Click, type, key or scroll in a window of an app `launch` started.
+/// Click, type, key or scroll in a window of an app `launch` started, or,
+/// under the user's desktop-control grant, of any app the app allows.
 fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     let id = op.input_window().unwrap_or_default();
     let list = windows()?;
@@ -107,14 +110,18 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         .iter()
         .find(|w| w.id == id)
         .ok_or_else(|| error("not_found", "no such window (see `gentle-screen windows`)"))?;
-    if !launched.allows(w.pid) {
-        return Err(error(
-            "not_allowed",
-            format!(
-                "{} wasn't started by `gentle-screen launch`; input only reaches apps it launched, never one you're using",
-                w.app
-            ),
-        ));
+    // Apps `launch` started need nothing more; any other app needs the
+    // running app's desktop-control grant, asked before anything is sent.
+    let epoch = if launched.allows(w.pid) {
+        None
+    } else {
+        Some(authorize(w, &op)?)
+    };
+    // Stop, panic or the timeout cut input under way.
+    let still =
+        || epoch.is_none_or(|epoch| ask_app(&json!({ "op": "holds", "epoch": epoch })).is_ok());
+    if !still() {
+        return Err(stopped());
     }
     native::input_ready().map_err(|e| error("permission", e))?;
     native::focus(w).map_err(|e| error("failed", e))?;
@@ -132,7 +139,15 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         Op::Type { text, .. } => native::type_text(w, &text),
         Op::Key { keys, .. } => parse_keys(&keys)
             .map_err(|e| e.to_string())
-            .and_then(|chords| chords.iter().try_for_each(|c| native::key(w, c))),
+            .and_then(|chords| {
+                chords.iter().try_for_each(|c| {
+                    if still() {
+                        native::key(w, c)
+                    } else {
+                        Err(STOPPED.into())
+                    }
+                })
+            }),
         Op::Scroll { x, y, dy, .. } => {
             let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
             inside(w, x, y)?;
@@ -140,10 +155,64 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         }
         _ => Ok(()),
     };
-    done.map_err(|e| error("failed", e))?;
+    done.map_err(|e| {
+        if e == STOPPED {
+            stopped()
+        } else {
+            error("failed", e)
+        }
+    })?;
     // Let the app react before the agent looks again.
     std::thread::sleep(Duration::from_millis(200));
     Ok(ok(json!({ "done": true })))
+}
+
+const STOPPED: &str = "desktop control ended";
+
+fn stopped() -> Value {
+    error(
+        "stopped",
+        "desktop control ended (Stop, panic or timeout) before this input finished; ask the user to grant it again",
+    )
+}
+
+/// Ask the running app to let input reach `w`, one of the user's apps;
+/// the grant's epoch when it does. No app, no grant: the launched-apps rule.
+fn authorize(w: &Window, op: &Op) -> Result<u64, Value> {
+    let app = AppIdentity {
+        pid: w.pid,
+        id: None,
+        name: w.app.clone(),
+    };
+    // Nothing reads the target yet, which counts as risky (fails closed).
+    let risk = op_risk(op, None, None);
+    let answer = match ask_app(&json!({ "op": "authorize", "app": app, "risk": risk })) {
+        Err(answer) if answer["error"]["kind"] != "not_granted" => return Err(answer),
+        Err(_) => {
+            return Err(error(
+                "not_allowed",
+                format!(
+                    "{} wasn't started by `gentle-screen launch`; input only reaches apps it launched, never one you're using, unless the user turns desktop control on in the Gentle Shell app",
+                    w.app
+                ),
+            ));
+        }
+        Ok(answer) => answer,
+    };
+    answer["ok"]["epoch"]
+        .as_u64()
+        .ok_or_else(|| error("failed", "the Gentle Shell app gave no grant"))
+}
+
+/// One desktop-control request to the running app; an app that can't be
+/// reached refuses like one with no grant.
+fn ask_app(request: &Value) -> Result<Value, Value> {
+    let wait = crate::platform::instance::SCREEN_WAIT + Duration::from_secs(5);
+    match crate::platform::instance::screen(request, wait) {
+        Ok(answer) if answer.get("ok").is_some() => Ok(answer),
+        Ok(answer) => Err(answer),
+        Err(e) => Err(error("not_granted", e)),
+    }
 }
 
 fn inside(w: &Window, x: f64, y: f64) -> Result<(), Value> {

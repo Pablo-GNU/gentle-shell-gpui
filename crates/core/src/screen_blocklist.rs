@@ -10,10 +10,12 @@
 //! pid, or neither id nor name) is blocked.
 
 /// The app input would reach: the owner of the window it is aimed at.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AppIdentity {
     pub pid: u32,
+    #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
     pub name: String,
 }
 

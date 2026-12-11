@@ -134,6 +134,86 @@ impl Session {
     }
 }
 
+/// What `gentle-screen` asks the app before input reaches one of the
+/// user's apps (the CLI itself lets launched apps through).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    /// May input reach `app`, and does it need the user's confirmation?
+    Authorize {
+        app: AppIdentity,
+        #[serde(default)]
+        risk: Option<crate::screen_risk::Risk>,
+    },
+    /// May input allowed under `epoch` go on?
+    Holds { epoch: u64 },
+}
+
+/// The app's answer to a [`Request`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Allow {
+        epoch: u64,
+    },
+    /// Allowed once the user confirms `risk` (and the grant still holds).
+    Confirm {
+        epoch: u64,
+        risk: crate::screen_risk::Risk,
+    },
+    Refuse {
+        kind: &'static str,
+        message: String,
+    },
+}
+
+/// How the app answers `request` at `now_ms`; `own_pid` is the app's.
+pub fn answer(session: &Session, now_ms: u64, own_pid: u32, request: &Request) -> Answer {
+    match request {
+        Request::Holds { epoch } if session.holds(*epoch, now_ms) => {
+            Answer::Allow { epoch: *epoch }
+        }
+        Request::Holds { .. } => Answer::Refuse {
+            kind: "stopped",
+            message:
+                "desktop control ended (Stop, panic or timeout); ask the user to grant it again"
+                    .into(),
+        },
+        // The CLI lets launched apps through itself, so none are named here.
+        Request::Authorize { app, risk } => {
+            match access(session, now_ms, app, own_pid, &[], |_| None) {
+                Access::Desktop { epoch } => match risk {
+                    Some(risk) if !session.yolo(now_ms) => Answer::Confirm {
+                        epoch,
+                        risk: risk.clone(),
+                    },
+                    _ => Answer::Allow { epoch },
+                },
+                Access::Blocked(label) => Answer::Refuse {
+                    kind: "blocked",
+                    message: format!("desktop control never drives {label}"),
+                },
+                Access::NotGranted | Access::Launched => Answer::Refuse {
+                    kind: "not_granted",
+                    message: "desktop control is off; the user turns it on in the Gentle Shell app"
+                        .into(),
+                },
+            }
+        }
+    }
+}
+
+/// `answer` as the JSON line `gentle-screen` reads. A `Confirm` the user
+/// hasn't answered yet is refused: nothing runs without the confirmation.
+pub fn reply(answer: &Answer) -> serde_json::Value {
+    match answer {
+        Answer::Allow { epoch } => crate::screen::ok(serde_json::json!({ "epoch": epoch })),
+        Answer::Confirm { .. } => {
+            crate::screen::error("declined", "the user didn't confirm this input")
+        }
+        Answer::Refuse { kind, message } => crate::screen::error(kind, message.clone()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +417,169 @@ mod tests {
             "a stopped grant's input never resumes under the next one"
         );
         assert!(session.holds(1, NOW));
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use crate::screen_risk::{Risk, Role};
+    use serde_json::json;
+
+    const NOW: u64 = 1_700_000_000_000;
+    const OWN: u32 = 4242;
+
+    fn authorize(id: &str, risk: Option<Risk>) -> Request {
+        Request::Authorize {
+            app: AppIdentity {
+                pid: 7,
+                id: Some(id.into()),
+                name: id.into(),
+            },
+            risk,
+        }
+    }
+
+    fn send() -> Risk {
+        Risk::Press {
+            role: Role::Button,
+            label: "Send".into(),
+        }
+    }
+
+    fn refused(answer: Answer) -> &'static str {
+        match answer {
+            Answer::Refuse { kind, .. } => kind,
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn requests_read_from_the_cli_json() {
+        let line = json!({"op": "authorize", "app": {"pid": 7, "id": "firefox", "name": "Firefox"},
+            "risk": {"kind": "press", "role": "button", "label": "Send"}});
+        let request: Request = serde_json::from_value(line).unwrap();
+        assert_eq!(
+            request,
+            Request::Authorize {
+                app: AppIdentity {
+                    pid: 7,
+                    id: Some("firefox".into()),
+                    name: "Firefox".into()
+                },
+                risk: Some(send()),
+            }
+        );
+        let holds: Request = serde_json::from_value(json!({"op": "holds", "epoch": 3})).unwrap();
+        assert_eq!(holds, Request::Holds { epoch: 3 });
+        let unreadable: Request = serde_json::from_value(
+            json!({"op": "authorize", "app": {"pid": 7}, "risk": {"kind": "unreadable"}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            unreadable,
+            Request::Authorize {
+                risk: Some(Risk::Unreadable),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn without_a_grant_input_is_refused() {
+        let session = Session::default();
+        assert_eq!(
+            refused(answer(&session, NOW, OWN, &authorize("firefox", None))),
+            "not_granted"
+        );
+    }
+
+    #[test]
+    fn a_blocked_app_is_refused_and_named() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        let a = answer(&session, NOW, OWN, &authorize("keepassxc", None));
+        assert!(
+            matches!(&a, Answer::Refuse { kind: "blocked", message } if message.contains("KeePassXC")),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn granted_input_is_allowed_with_its_epoch() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        assert_eq!(
+            answer(&session, NOW, OWN, &authorize("firefox", None)),
+            Answer::Allow { epoch: 0 }
+        );
+    }
+
+    #[test]
+    fn risky_input_needs_a_confirmation_unless_yolo_is_on() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        assert_eq!(
+            answer(&session, NOW, OWN, &authorize("firefox", Some(send()))),
+            Answer::Confirm {
+                epoch: 0,
+                risk: send()
+            }
+        );
+        session.set_yolo(true, NOW);
+        assert_eq!(
+            answer(&session, NOW, OWN, &authorize("firefox", Some(send()))),
+            Answer::Allow { epoch: 0 }
+        );
+        // Yolo never opens a blocked app or skips the grant.
+        assert_eq!(
+            refused(answer(
+                &session,
+                NOW,
+                OWN,
+                &authorize("keepassxc", Some(send()))
+            )),
+            "blocked"
+        );
+        session.end(End::Stopped);
+        assert_eq!(
+            refused(answer(&session, NOW, OWN, &authorize("firefox", None))),
+            "not_granted"
+        );
+    }
+
+    #[test]
+    fn input_under_way_holds_only_under_its_grant() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        assert_eq!(
+            answer(&session, NOW, OWN, &Request::Holds { epoch: 0 }),
+            Answer::Allow { epoch: 0 }
+        );
+        session.end(End::Panic);
+        assert_eq!(
+            refused(answer(&session, NOW, OWN, &Request::Holds { epoch: 0 })),
+            "stopped"
+        );
+    }
+
+    #[test]
+    fn replies_are_the_screen_json_shape() {
+        assert_eq!(
+            reply(&Answer::Allow { epoch: 2 }),
+            json!({"ok": {"epoch": 2}})
+        );
+        let unconfirmed = reply(&Answer::Confirm {
+            epoch: 2,
+            risk: send(),
+        });
+        assert_eq!(unconfirmed["error"]["kind"], "declined");
+        assert_eq!(
+            reply(&Answer::Refuse {
+                kind: "blocked",
+                message: "no".into()
+            }),
+            json!({"error": {"kind": "blocked", "message": "no"}})
+        );
     }
 }

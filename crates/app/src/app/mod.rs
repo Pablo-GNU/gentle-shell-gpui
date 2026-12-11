@@ -148,6 +148,7 @@ pub fn run(
         crate::shared::kisses::init(cx);
         crate::shared::panel_borders::init(cx);
         crate::features::genui::mode::init(cx);
+        crate::features::screen_desktop::init(cx);
         crate::features::session::input_style::init(cx);
         crate::features::session::chat_width::init(cx);
         crate::shared::language::init(cx);
@@ -284,6 +285,12 @@ pub fn run(
                                 "the window is closed",
                             ));
                         }
+                        continue;
+                    }
+                    instance::Incoming::Screen { request, reply } => {
+                        cx.update(|cx| {
+                            crate::features::screen_desktop::request(request, reply, cx)
+                        });
                         continue;
                     }
                 };

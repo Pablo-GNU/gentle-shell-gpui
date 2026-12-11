@@ -46,7 +46,8 @@ const SEND_LIKE_FIELD: &[&str] = &[
 ];
 
 /// An element's role, as the platform reader maps it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Role {
     Button,
     MenuItem,
@@ -88,7 +89,8 @@ pub enum Act<'a> {
 }
 
 /// Why an input needs a confirmation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Risk {
     /// It presses a button, menu item or link whose text is risky.
     Press { role: Role, label: String },
@@ -195,6 +197,32 @@ pub fn assess(act: Act<'_>) -> Option<Risk> {
             }
         }
         Act::Other => None,
+    }
+}
+
+/// The risk of a `gentle-screen` input op, given what the platform reader
+/// saw: the element under the click point (then its ancestors) and the
+/// focused element. `None` for what it couldn't read, which fails closed.
+/// Keys: Return or Space in any chord (`ctrl+enter` sends too) are checked.
+pub fn op_risk(
+    op: &crate::screen::Op,
+    under: Option<&[Element]>,
+    focus: Option<&Focus>,
+) -> Option<Risk> {
+    use crate::screen::{Key, Op, parse_keys};
+    match op {
+        Op::Click { .. } => assess(Act::Click(under)),
+        Op::Type { text, .. } => assess(Act::Type(text, focus)),
+        // Keys it can't read are checked by the op itself, which refuses them.
+        Op::Key { keys, .. } => parse_keys(keys)
+            .ok()?
+            .iter()
+            .find_map(|chord| match chord.key {
+                Key::Enter => assess(Act::Return(focus)),
+                Key::Space => assess(Act::Space(focus)),
+                _ => None,
+            }),
+        _ => None,
     }
 }
 
@@ -375,5 +403,77 @@ mod tests {
     #[test]
     fn other_input_is_never_risky() {
         assert_eq!(assess(Act::Other), None);
+    }
+}
+
+#[cfg(test)]
+mod op_tests {
+    use super::*;
+    use crate::screen::parse_args;
+
+    fn op(line: &str) -> crate::screen::Op {
+        parse_args(&line.split(' ').map(String::from).collect::<Vec<_>>()).unwrap()
+    }
+
+    fn field(label: &str) -> Focus {
+        Focus {
+            element: Element {
+                role: Role::TextField,
+                label: label.into(),
+            },
+            ..Focus::default()
+        }
+    }
+
+    #[test]
+    fn unread_clicks_and_submitting_keys_fail_closed() {
+        assert_eq!(
+            op_risk(&op("click 1 10 10"), None, None),
+            Some(Risk::Unreadable)
+        );
+        assert_eq!(
+            op_risk(&op("key 1 tab enter"), None, None),
+            Some(Risk::Unreadable)
+        );
+        assert_eq!(
+            op_risk(&op("key 1 ctrl+enter"), None, None),
+            Some(Risk::Unreadable)
+        );
+        assert_eq!(
+            op_risk(&op("key 1 space"), None, None),
+            Some(Risk::Unreadable)
+        );
+    }
+
+    #[test]
+    fn scrolling_other_keys_and_one_word_are_never_risky() {
+        assert_eq!(op_risk(&op("scroll 1 300"), None, None), None);
+        assert_eq!(op_risk(&op("key 1 ctrl+s tab"), None, None), None);
+        assert_eq!(op_risk(&op("type 1 hello"), None, None), None);
+    }
+
+    #[test]
+    fn what_the_reader_saw_decides_when_it_saw_it() {
+        let send = [Element {
+            role: Role::Button,
+            label: "Send".into(),
+        }];
+        assert_eq!(
+            op_risk(&op("click 1 10 10"), Some(&send), None),
+            Some(Risk::Press {
+                role: Role::Button,
+                label: "Send".into()
+            })
+        );
+        assert_eq!(
+            op_risk(&op("key 1 enter"), None, Some(&field("Search"))),
+            None
+        );
+        assert_eq!(
+            op_risk(&op("key 1 enter"), None, Some(&field("Message"))),
+            Some(Risk::SendField {
+                label: "Message".into()
+            })
+        );
     }
 }
