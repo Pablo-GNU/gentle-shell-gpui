@@ -141,7 +141,9 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     };
     native::input_ready().map_err(|e| error("permission", e))?;
     native::focus(w).map_err(|e| error("failed", e))?;
-    in_front(w, &op)?;
+    // Input goes where the window is now, the same place just checked.
+    let now = in_front(w, &op)?;
+    let w = &now;
     let done = match op {
         Op::Click {
             x,
@@ -182,16 +184,19 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
 /// it, the window in front (at the click point, or of all for keys) must
 /// be its app's, never another app or Gentle Shell asking the user
 /// something. Window managers raise windows a moment later, so it looks
-/// again for up to half a second.
-fn in_front(w: &Window, op: &Op) -> Result<(), Value> {
+/// again for up to half a second. Gives the window as listed now.
+fn in_front(w: &Window, op: &Op) -> Result<Window, Value> {
     let at = match *op {
         Op::Click { x, y, .. } => Some((x, y)),
         Op::Scroll { x, y, .. } => Some((x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.))),
         _ => None,
     };
     for attempt in 0..5 {
-        if reaches(&windows()?, w, at) {
-            return Ok(());
+        let list = windows()?;
+        if reaches(&list, w, at)
+            && let Some(now) = list.into_iter().find(|n| n.id == w.id)
+        {
+            return Ok(now);
         }
         if attempt < 4 {
             std::thread::sleep(Duration::from_millis(100));
