@@ -328,7 +328,14 @@ pub fn app_id(w: &Window) -> Option<String> {
         return None;
     }
     let exe = std::fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?;
-    Some(exe.file_name()?.to_string_lossy().into_owned())
+    exe_name(&exe)
+}
+
+/// An executable's name from its `/proc/<pid>/exe` link, which reads
+/// `… (deleted)` once a package upgrade replaced the file it runs.
+fn exe_name(exe: &std::path::Path) -> Option<String> {
+    let name = exe.file_name()?.to_string_lossy();
+    Some(name.strip_suffix(" (deleted)").unwrap_or(&name).to_string())
 }
 
 pub fn type_text(_: &Window, text: &str) -> Result<(), String> {
@@ -508,6 +515,16 @@ mod app_id_tests {
         let me = std::env::current_exe().unwrap();
         let name = me.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(app_id(&window(std::process::id())), Some(name));
+    }
+
+    #[test]
+    fn an_executable_replaced_while_running_keeps_its_name() {
+        let exe = std::path::Path::new("/usr/bin/keepassxc (deleted)");
+        assert_eq!(exe_name(exe).as_deref(), Some("keepassxc"));
+        assert_eq!(
+            exe_name(std::path::Path::new("/usr/bin/firefox")).as_deref(),
+            Some("firefox")
+        );
     }
 
     #[test]

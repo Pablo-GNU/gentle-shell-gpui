@@ -156,8 +156,10 @@ fn decide(request: Request, reply: Sender<Value>, window: &mut Window, cx: &mut 
                     return;
                 }
                 grant(cx);
-                // Granted: the same input may still need its confirmation.
-                decide(request.clone(), reply.clone(), window, cx);
+                // Granted: the same input may still need its confirmation,
+                // asked once this dialog is gone.
+                let (request, reply) = (request.clone(), reply.clone());
+                window.defer(cx, move |window, cx| decide(request, reply, window, cx));
             });
         }
         Answer::Confirm { epoch, risk } => {
