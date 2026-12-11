@@ -281,6 +281,12 @@ fn drive_screen(launched: &Launched, op: &Op) -> Result<Value, Value> {
     if !there {
         return Err(input_error(COVERED.into()));
     }
+    // Stop or panic during that wait cut this click too.
+    let holds = epoch
+        .is_none_or(|epoch| ask_app(&json!({ "op": "holds", "epoch": epoch }), HOLDS_WAIT).is_ok());
+    if !holds {
+        return Err(stopped());
+    }
     let done = match *op {
         Op::Click { button, count, .. } => native::click(&screen, x, y, button, count),
         Op::Scroll { dy, .. } => native::scroll(&screen, x, y, dy),
