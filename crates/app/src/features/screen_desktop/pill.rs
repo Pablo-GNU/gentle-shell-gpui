@@ -93,8 +93,12 @@ pub(super) fn show(cx: &mut App) {
     }
 }
 
+/// Close the pill. Deferred, because Stop asks for it from inside the
+/// pill's own update, where updating the same window fails.
 pub(super) fn close(cx: &mut App) {
     if let Some(handle) = cx.global_mut::<DesktopControl>().pill.take() {
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
     }
 }
