@@ -309,6 +309,19 @@ pub fn window_at(at_x: f64, at_y: f64) -> Result<Window, String> {
     Err("no app can be told at that point (a Wayland window, or no window): click inside a window instead".into())
 }
 
+/// The accessibility element under `x`, `y` (a point of the screen, in
+/// input units) and its ancestors, nearest first, when it belongs to `w`'s
+/// process. `None` when it can't be read, which asks the user (fails closed).
+pub fn element_at(_w: &Window, _x: f64, _y: f64) -> Option<Vec<gentle_core::screen_risk::Element>> {
+    None
+}
+
+/// `w`'s app's focused element and its window's default button, when the
+/// focus is in `w`'s process. `None` when it can't be read (asks the user).
+pub fn focused_in(_w: &Window) -> Option<gentle_core::screen_risk::Focus> {
+    None
+}
+
 /// A PNG of what the screen shows where `w` is.
 pub fn capture_window(w: &Window) -> Result<Vec<u8>, String> {
     connect()?.capture(w.x, w.y, w.width, w.height)

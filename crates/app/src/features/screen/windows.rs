@@ -94,6 +94,19 @@ pub fn window_at(x: f64, y: f64) -> Result<Window, String> {
     })
 }
 
+/// The accessibility element under `x`, `y` (a point of the screen, in
+/// input units) and its ancestors, nearest first, when it belongs to `w`'s
+/// process. `None` when it can't be read, which asks the user (fails closed).
+pub fn element_at(_w: &Window, _x: f64, _y: f64) -> Option<Vec<gentle_core::screen_risk::Element>> {
+    None
+}
+
+/// `w`'s app's focused element and its window's default button, when the
+/// focus is in `w`'s process. `None` when it can't be read (asks the user).
+pub fn focused_in(_w: &Window) -> Option<gentle_core::screen_risk::Focus> {
+    None
+}
+
 /// Visible, titled app windows, frontmost first.
 pub fn windows() -> Result<Vec<Window>, String> {
     dpi_aware();

@@ -339,11 +339,37 @@ fn authorize(w: &Window, op: &Op) -> Result<u64, Value> {
         id: native::app_id(w),
         name: w.app.clone(),
     };
-    // Nothing reads the target yet, which counts as risky (fails closed).
-    let risk = op_risk(op, None, None);
+    // What the platform reader sees at the target; unread counts as risky.
+    let (under, focus) = read_target(w, op);
+    let risk = op_risk(op, under.as_deref(), focus.as_ref());
     let request = json!({ "op": "authorize", "app": app, "risk": risk });
     let wait = crate::platform::instance::SCREEN_WAIT + Duration::from_secs(5);
     granted(ask_app(&request, wait), &w.app)
+}
+
+/// What the accessibility reader sees where `op` lands on `w`: the element
+/// under a click (a point of the screen: window-relative plus the window's
+/// place, or a `--screen` point as is), the focused element for keys and text.
+fn read_target(
+    w: &Window,
+    op: &Op,
+) -> (
+    Option<Vec<gentle_core::screen_risk::Element>>,
+    Option<gentle_core::screen_risk::Focus>,
+) {
+    match *op {
+        Op::Click {
+            window: Some(_),
+            x,
+            y,
+            ..
+        } => (native::element_at(w, w.x + x, w.y + y), None),
+        Op::Click {
+            window: None, x, y, ..
+        } => (native::element_at(w, x, y), None),
+        Op::Type { .. } | Op::Key { .. } => (None, native::focused_in(w)),
+        _ => (None, None),
+    }
 }
 
 /// The grant's epoch in the app's `answer` about `app`. No grant (or no
