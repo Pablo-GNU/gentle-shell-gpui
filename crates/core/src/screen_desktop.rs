@@ -111,12 +111,13 @@ pub fn access(
     launched: &[u32],
     parent: impl Fn(u32) -> Option<u32>,
 ) -> Access {
-    if crate::screen::may_drive(app.pid, launched, parent) {
+    // First: a blocked app is never reached, launched or not.
+    if let Some(reason) = blocked_reason(app, own_pid) {
+        Access::Blocked(reason)
+    } else if crate::screen::may_drive(app.pid, launched, parent) {
         Access::Launched
     } else if !session.is_active(now_ms) {
         Access::NotGranted
-    } else if let Some(reason) = blocked_reason(app, own_pid) {
-        Access::Blocked(reason)
     } else {
         Access::Desktop {
             epoch: session.epoch,
@@ -193,15 +194,8 @@ pub fn answer(session: &Session, now_ms: u64, own_pid: u32, request: &Request) -
                     kind: "blocked",
                     message: format!("desktop control never drives {label}"),
                 },
-                // A blocked app is refused without bothering the user.
-                Access::NotGranted => match blocked_reason(app, own_pid) {
-                    Some(label) => Answer::Refuse {
-                        kind: "blocked",
-                        message: format!("desktop control never drives {label}"),
-                    },
-                    None => Answer::AskGrant,
-                },
-                Access::Launched => Answer::AskGrant,
+                // `access` already refused a blocked app, without asking.
+                Access::NotGranted | Access::Launched => Answer::AskGrant,
             }
         }
     }
@@ -368,6 +362,18 @@ mod tests {
             id: Some(id.into()),
             name: id.into(),
         }
+    }
+
+    #[test]
+    fn a_blocked_app_is_blocked_even_when_launched() {
+        // `launch --app keepassxc` could adopt the user's running password
+        // manager; being "launched" never opens a blocked app.
+        let session = Session::default();
+        let keepass = app(42, "keepassxc");
+        assert_eq!(
+            access(&session, NOW, &keepass, OWN, &[42], no_parent),
+            Access::Blocked("KeePassXC")
+        );
     }
 
     #[test]

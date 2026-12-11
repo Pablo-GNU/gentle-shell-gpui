@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gentle_core::screen::{
     Op, Window, error, matches, may_drive, ok, parse_args, parse_keys, pick, reaches,
 };
-use gentle_core::screen_blocklist::AppIdentity;
+use gentle_core::screen_blocklist::{AppIdentity, OWN_LABEL};
 use gentle_core::screen_desktop::type_pieces;
 use gentle_core::screen_risk::op_risk;
 use serde_json::{Value, json};
@@ -111,6 +111,16 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         .iter()
         .find(|w| w.id == id)
         .ok_or_else(|| error("not_found", "no such window (see `gentle-screen windows`)"))?;
+    // Blocked apps are never reached, even ones `launch` started or adopted;
+    // only a Gentle Shell the agent started itself (a build under test) is
+    // not the user's.
+    let own_build = |reason: &&str| *reason == OWN_LABEL && launched.allows(w.pid);
+    if let Some(reason) = blocked(w).filter(|r| !own_build(r)) {
+        return Err(error(
+            "blocked",
+            format!("gentle-screen never drives {reason}"),
+        ));
+    }
     // Apps `launch` started need nothing more; any other app needs the
     // running app's desktop-control grant, asked before anything is sent.
     let epoch = if launched.allows(w.pid) {
@@ -236,6 +246,18 @@ fn input_error(e: String) -> Value {
     }
 }
 
+/// Why input may never reach `w`'s app (`gentle_core::screen_blocklist`).
+/// This process isn't the app, so the app itself is caught by its id and
+/// name, not its pid.
+fn blocked(w: &Window) -> Option<&'static str> {
+    let app = AppIdentity {
+        pid: w.pid,
+        id: native::app_id(w),
+        name: w.app.clone(),
+    };
+    gentle_core::screen_blocklist::blocked_reason(&app, u32::MAX)
+}
+
 /// Ask the running app to let input reach `w`, one of the user's apps;
 /// the grant's epoch when it does. No app, no grant: the launched-apps rule.
 fn authorize(w: &Window, op: &Op) -> Result<u64, Value> {
@@ -359,6 +381,13 @@ fn launch(
         });
         if let Some(w) = found {
             if !launched.allows(w.pid) {
+                // Matched by name only: never adopt an app input may not reach.
+                if let Some(reason) = blocked(&w) {
+                    return Err(error(
+                        "blocked",
+                        format!("gentle-screen never drives {reason}"),
+                    ));
+                }
                 launched.pids.push(w.pid);
                 launched.save();
             }
