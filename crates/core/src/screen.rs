@@ -5,7 +5,8 @@
 //! runs them through the OS (`features/screen`); this module only reads and
 //! words them.
 //!
-//! Input only reaches apps `gentle-screen launch` started (and their child
+//! Without the user's desktop-control grant (`crate::screen_desktop`),
+//! input only reaches apps `gentle-screen launch` started (and their child
 //! processes), never an app the user is using: see [`may_drive`].
 
 use serde::{Deserialize, Serialize};
@@ -290,8 +291,9 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen quit <pid>
   gentle-screen --json '<op>'
 
-x and y are pixels of that window's screenshot. Input only reaches apps
-`launch` started. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
+x and y are pixels of that window's screenshot. Input reaches apps
+`launch` started, and the user's other apps once they allow desktop
+control in the Gentle Shell app. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
 
 /// The op in `gentle-screen`'s arguments.
 pub fn parse_args(args: &[String]) -> Result<Op, String> {
