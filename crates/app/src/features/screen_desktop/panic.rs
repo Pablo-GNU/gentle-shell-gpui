@@ -33,6 +33,10 @@ pub(super) fn arm(cx: &mut App) {
         .name("desktop-panic".into())
         .spawn(move || {
             let Some(keys) = keys::Keys::open() else {
+                // No keyboard to read (no X11 display): Stop in the title bar
+                // and the timeout still end control; a later grant tries again.
+                let _ = ARMED.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+                eprintln!("desktop control: the panic shortcut can't read the keyboard");
                 return;
             };
             while ARMED.load(Ordering::SeqCst) == id {

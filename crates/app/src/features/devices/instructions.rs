@@ -40,7 +40,8 @@ instead of claiming the validation passed. The project's own test suites \
 development they started), use the same tool on those windows: Gentle Shell asks them to allow desktop \
 control for 30 minutes and to confirm risky input, and never reaches password managers, system settings \
 or itself. Touch the user's apps only when the task needs them. If the answer is `declined`, don't retry \
-without asking; `covered`, take a screenshot and try again; `stopped` or `not_allowed`, tell the user.
+without asking; `blocked`, that app is never reachable; `covered`, take a screenshot and try again; \
+`stopped` or `not_allowed`, ask the user before going on.
 ";
 
 const DEVICES: &str = "\
