@@ -309,6 +309,17 @@ fn entries(platform: Platform) -> &'static [Entry] {
     }
 }
 
+/// An id given as an executable path or name (`C:\...\consent.exe`,
+/// `/usr/bin/keepassxc`) reduced to the stem the lists hold.
+fn file_stem(id: &str) -> &str {
+    let id = id.trim().trim_end_matches(['/', '\\']);
+    let id = id.rsplit(['/', '\\']).next().unwrap_or(id);
+    match id.len().checked_sub(4) {
+        Some(at) if id.is_char_boundary(at) && id[at..].eq_ignore_ascii_case(".exe") => &id[..at],
+        _ => id,
+    }
+}
+
 fn id_matches(id: &str, blocked: &str) -> bool {
     let (id, blocked) = (id.to_lowercase(), blocked.to_lowercase());
     id == blocked
@@ -327,7 +338,7 @@ fn blocked_reason_on(platform: Platform, app: &AppIdentity, own_pid: u32) -> Opt
     if app.pid == own_pid {
         return Some(OWN_LABEL);
     }
-    let id = app.id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    let id = app.id.as_deref().map(file_stem).filter(|id| !id.is_empty());
     let name = app.name.trim();
     if app.pid == 0 || (id.is_none() && name.is_empty()) {
         return Some(UNIDENTIFIED);
@@ -523,6 +534,25 @@ mod tests {
         assert_eq!(
             blocked_reason(&app(Some(host.0), "x"), OWN_PID),
             Some(host.1)
+        );
+    }
+
+    #[test]
+    fn a_windows_image_path_or_exe_name_matches_its_stem() {
+        for id in [
+            "consent.exe",
+            "Consent.EXE",
+            r"C:\Windows\System32\consent.exe",
+        ] {
+            assert_eq!(
+                reason(Platform::Windows, Some(id), "x"),
+                Some("User Account Control"),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            reason(Platform::Linux, Some("/usr/bin/keepassxc"), "x"),
+            Some("KeePassXC")
         );
     }
 

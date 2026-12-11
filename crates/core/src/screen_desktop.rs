@@ -8,6 +8,8 @@
 //! confirmations for [`YOLO_MS`]) has its own switch; Stop leaves it on,
 //! panic turns it off. Ported from Gentle Dot's computer-control session.
 
+use crate::screen_blocklist::{AppIdentity, blocked_reason};
+
 pub const SESSION_MS: u64 = 30 * 60 * 1000;
 pub const YOLO_MS: u64 = 60 * 60 * 1000;
 
@@ -93,28 +95,42 @@ pub enum Access {
     /// An app `gentle-screen launch` started: the rule that holds without a grant.
     Launched,
     /// The user's app, under an active desktop-control grant of this epoch.
-    Desktop {
-        epoch: u64,
-    },
-    Denied,
+    Desktop { epoch: u64 },
+    /// The user's app, with no active grant.
+    NotGranted,
+    /// The user's app is one input may never reach (see [`crate::screen_blocklist`]).
+    Blocked(&'static str),
 }
 
-/// How input may reach a window of `pid` at `now_ms`.
+/// How input may reach `app`'s window at `now_ms`: the one decision that
+/// combines the launched-apps rule, the grant and the blocklist.
 pub fn access(
     session: &Session,
     now_ms: u64,
-    pid: u32,
+    app: &AppIdentity,
+    own_pid: u32,
     launched: &[u32],
     parent: impl Fn(u32) -> Option<u32>,
 ) -> Access {
-    if crate::screen::may_drive(pid, launched, parent) {
+    if crate::screen::may_drive(app.pid, launched, parent) {
         Access::Launched
-    } else if session.is_active(now_ms) {
+    } else if !session.is_active(now_ms) {
+        Access::NotGranted
+    } else if let Some(reason) = blocked_reason(app, own_pid) {
+        Access::Blocked(reason)
+    } else {
         Access::Desktop {
             epoch: session.epoch,
         }
-    } else {
-        Access::Denied
+    }
+}
+
+impl Session {
+    /// Whether input allowed under `epoch` may still go on at `now_ms`:
+    /// the grant it came from is the active one. Checked before each piece
+    /// of input, so Stop and panic cut an op that is under way.
+    pub fn holds(&self, epoch: u64, now_ms: u64) -> bool {
+        self.epoch == epoch && self.is_active(now_ms)
     }
 }
 
@@ -225,24 +241,38 @@ mod tests {
         None
     }
 
+    const OWN: u32 = 4242;
+
+    fn app(pid: u32, id: &str) -> AppIdentity {
+        AppIdentity {
+            pid,
+            id: Some(id.into()),
+            name: id.into(),
+        }
+    }
+
     #[test]
     fn launched_apps_keep_their_access_without_a_grant() {
         let session = Session::default();
         assert_eq!(
-            access(&session, NOW, 42, &[42], no_parent),
+            access(&session, NOW, &app(42, "calc"), OWN, &[42], no_parent),
             Access::Launched
         );
         // A child of a launched app, as `may_drive` already allows.
+        let child = |p| (p == 43).then_some(42);
         assert_eq!(
-            access(&session, NOW, 43, &[42], |p| (p == 43).then_some(42)),
+            access(&session, NOW, &app(43, "calc"), OWN, &[42], child),
             Access::Launched
         );
     }
 
     #[test]
-    fn the_users_apps_are_denied_without_a_grant() {
+    fn the_users_apps_need_a_grant() {
         let session = Session::default();
-        assert_eq!(access(&session, NOW, 7, &[42], no_parent), Access::Denied);
+        assert_eq!(
+            access(&session, NOW, &app(7, "firefox"), OWN, &[42], no_parent),
+            Access::NotGranted
+        );
     }
 
     #[test]
@@ -252,24 +282,60 @@ mod tests {
         session.end(End::Stopped);
         session.grant(NOW);
         assert_eq!(
-            access(&session, NOW, 7, &[42], no_parent),
+            access(&session, NOW, &app(7, "firefox"), OWN, &[42], no_parent),
             Access::Desktop { epoch: 1 }
-        );
-        assert_eq!(
-            access(&session, NOW, 42, &[42], no_parent),
-            Access::Launched
         );
     }
 
     #[test]
-    fn an_expired_or_stopped_grant_denies_again() {
+    fn a_grant_never_reaches_a_blocked_app() {
         let mut session = Session::default();
         session.grant(NOW);
+        let blocked = access(&session, NOW, &app(7, "keepassxc"), OWN, &[], no_parent);
+        assert_eq!(blocked, Access::Blocked("KeePassXC"));
+        let me = access(&session, NOW, &app(OWN, "anything"), OWN, &[], no_parent);
+        assert!(matches!(me, Access::Blocked(_)));
+        let unknown = AppIdentity {
+            pid: 0,
+            id: None,
+            name: String::new(),
+        };
         assert_eq!(
-            access(&session, NOW + SESSION_MS, 7, &[], no_parent),
-            Access::Denied
+            access(&session, NOW, &unknown, OWN, &[], no_parent),
+            Access::Blocked(crate::screen_blocklist::UNIDENTIFIED)
+        );
+    }
+
+    #[test]
+    fn an_expired_or_stopped_grant_needs_a_new_one() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        let firefox = app(7, "firefox");
+        assert_eq!(
+            access(&session, NOW + SESSION_MS, &firefox, OWN, &[], no_parent),
+            Access::NotGranted
         );
         session.end(End::Panic);
-        assert_eq!(access(&session, NOW, 7, &[], no_parent), Access::Denied);
+        assert_eq!(
+            access(&session, NOW, &firefox, OWN, &[], no_parent),
+            Access::NotGranted
+        );
+    }
+
+    #[test]
+    fn input_holds_only_under_the_grant_it_came_from() {
+        let mut session = Session::default();
+        assert!(!session.holds(0, NOW));
+        session.grant(NOW);
+        assert!(session.holds(0, NOW));
+        assert!(!session.holds(0, NOW + SESSION_MS));
+        session.end(End::Stopped);
+        assert!(!session.holds(0, NOW));
+        session.grant(NOW);
+        assert!(
+            !session.holds(0, NOW),
+            "a stopped grant's input never resumes under the next one"
+        );
+        assert!(session.holds(1, NOW));
     }
 }
