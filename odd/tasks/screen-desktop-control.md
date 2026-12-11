@@ -22,8 +22,8 @@ Platforms: Linux, macOS and Windows. Reference implementation: Gentleman-Program
 ## Tasks
 
 - T1 [S1-S7] Explore: map `features/screen` (cli, linux, macos, windows), the `screen` tool, how the app hosts dialogs/shortcuts, and gentle-dot's session/blocklist/risk/glow modules; produce the design (grant state owner, IPC between `gentle-screen` CLI and the running app, risk detection per OS). Route: gentle-ai-explore. Commit: —
-- T2 [S2,S4,S9,S12] Pure rules in `gentle-core`: desktop-control session (grant, expiry, epoch, stop) and the drive decision (`may_drive` or granted mode). Route: inline, test-first. Commit: —
-- T3 [S5] Blocklist per OS in `gentle-core`, with tests. Route: inline, test-first. Commit: —
+- T2 [S2,S4,S9,S12] Pure rules in `gentle-core`: desktop-control session (grant, expiry, epoch, stop) and the drive decision (`may_drive` or granted mode). Route: inline, test-first. Commit: a8c66148 (done)
+- T3 [S5] Blocklist per OS in `gentle-core`, with tests. Route: inline, test-first. Commit: 97b46e45 (done)
 - T4 [S6] Risky-action rules in `gentle-core` and the native confirmation in the app. Route: TBD after T1. Commit: —
 - T5 [S4,S7] App UI: grant dialog, Stop, panic shortcut, on-screen indicator; locale keys en/es. Route: TBD after T1. Commit: —
 - T6 [S1,S3] Wire the mode into `gentle-screen` ops (CLI, `screen` tool, agent instructions, help, docs) on Linux, macOS and Windows. Route: TBD after T1. Commit: —
@@ -36,4 +36,5 @@ Platforms: Linux, macOS and Windows. Reference implementation: Gentleman-Program
 - L3 (user): selected "Extender gentle-screen con un modo escritorio con permiso".
 - L5 (evidence, T1 explorer): `gentle-screen` runs in-process without the app; `may_drive` enforced only at `features/screen/cli.rs:101-111` (and Quit at 71-77); screenshots ungated; launched pids in unsigned `<data>/screen/launched.json`. Design (A): add `Incoming::Screen` to the loopback instance IPC (`platform/instance.rs`); the grant lives only in app memory, set only from the UI; every desktop-mode op asks the app (epoch/expiry/blocklist/risk) before the CLI sends input; no app running => desktop mode refused, `may_drive` unchanged. Gaps: no global hotkey, no overlay window, no accessibility readers (AT-SPI/AX/UIA), `Window` lacks app identity (bundle id / exe / WM_CLASS). Linux XTEST needs X11/XWayland.
 - L6 (user): "30 minutos, renovable a mano"; Wayland: "Rechazar el modo con un mensaje claro"; screenshots: "No, solo la entrada lo requiere"; yolo: "Sí, durante 1 hora". Agent defaults stated and not objected: fail-closed risk reading, fixed blocklist with Linux entries.
+- L7 (decision): the blocklist applies to `Access::Desktop` only; apps `gentle-screen launch` started keep today's rule unchanged (S2), so launching a blocked app and driving it stays as upstream has it — follow-up for upstream discussion. Slice boundary: T2+T3 (a8c66148, 97b46e45) are the first reviewable slice.
 - L4 (evidence): no upstream issue or PR covers desktop control (searched open/closed/merged). Related open work on the same files: issues #974, #992; PRs #975, #994 (Windows/WSL fixes). The `may_drive` rule comes from commit 51da3a86 (Ismael Osuna, 2026-11-21).

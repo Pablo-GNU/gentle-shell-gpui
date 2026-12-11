@@ -231,8 +231,19 @@ const LINUX: &[Entry] = &[
         names: &["Passwords and Keys", "Seahorse"],
     },
     Entry {
+        label: "Keyring prompt",
+        ids: &["gcr-prompter", "gnome-keyring-daemon"],
+        names: &[],
+    },
+    Entry {
         label: "KWallet",
-        ids: &["kwalletmanager5", "kwalletmanager", "ksecretd"],
+        ids: &[
+            "kwalletmanager5",
+            "kwalletmanager",
+            "ksecretd",
+            "kwalletd5",
+            "kwalletd6",
+        ],
         names: &["KWalletManager"],
     },
     Entry {
@@ -473,6 +484,8 @@ mod tests {
             ("xfce-polkit", "Authentication agent"),
             ("pinentry-gtk-2", "pinentry"),
             ("seahorse", "Passwords and Keys"),
+            ("gcr-prompter", "Keyring prompt"),
+            ("kwalletd6", "KWallet"),
             ("light-locker", "Screen locker"),
             ("keepassxc", "KeePassXC"),
             ("org.keepassxc.KeePassXC", "KeePassXC"),
@@ -481,6 +494,36 @@ mod tests {
         for (id, label) in cases {
             assert_eq!(reason(Platform::Linux, Some(id), "x"), Some(label), "{id}");
         }
+    }
+
+    #[test]
+    fn the_host_platform_list_is_the_one_in_use() {
+        let me = AppIdentity {
+            pid: OWN_PID,
+            id: None,
+            name: "x".into(),
+        };
+        assert_eq!(blocked_reason(&me, OWN_PID), Some(OWN_LABEL));
+        let own_id = if cfg!(target_os = "macos") {
+            "io.github.ismaelosuna7824.gentle-shell-gpui"
+        } else {
+            "gentle-shell-gpui"
+        };
+        assert_eq!(
+            blocked_reason(&app(Some(own_id), "x"), OWN_PID),
+            Some(OWN_LABEL)
+        );
+        let host = if cfg!(target_os = "macos") {
+            ("com.apple.keychainaccess", "Keychain Access")
+        } else if cfg!(windows) {
+            ("consent", "User Account Control")
+        } else {
+            ("gcr-prompter", "Keyring prompt")
+        };
+        assert_eq!(
+            blocked_reason(&app(Some(host.0), "x"), OWN_PID),
+            Some(host.1)
+        );
     }
 
     #[test]

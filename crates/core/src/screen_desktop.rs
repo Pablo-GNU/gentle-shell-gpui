@@ -51,6 +51,9 @@ impl Session {
 
     /// Starts (or renews) a grant of [`SESSION_MS`].
     pub fn grant(&mut self, now_ms: u64) {
+        // A lapse nobody observed yet still ends the old grant first, so its
+        // epoch can't carry over into the new one.
+        self.expire(now_ms);
         self.ends_at = Some(now_ms + SESSION_MS);
     }
 
@@ -147,6 +150,16 @@ mod tests {
         session.grant(NOW + 1_000);
         assert_eq!(session.ends_at(NOW + 1_000), Some(NOW + 1_000 + SESSION_MS));
         assert_eq!(session.epoch(), 0);
+    }
+
+    #[test]
+    fn renewing_after_an_unobserved_lapse_still_bumps_the_epoch() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        // The grant lapsed, but nothing called `expire` before the renewal.
+        session.grant(NOW + SESSION_MS + 10);
+        assert_eq!(session.epoch(), 1);
+        assert!(session.is_active(NOW + SESSION_MS + 10));
     }
 
     #[test]
