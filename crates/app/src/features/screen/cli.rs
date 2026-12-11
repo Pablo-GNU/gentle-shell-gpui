@@ -341,7 +341,8 @@ fn authorize(w: &Window, op: &Op) -> Result<u64, Value> {
     };
     // What the platform reader sees at the target; unread counts as risky.
     let (under, focus) = read_target(w, op);
-    let risk = op_risk(op, under.as_deref(), focus.as_ref());
+    // Judged on the whole labels; only the reason's start travels.
+    let risk = op_risk(op, under.as_deref(), focus.as_ref()).map(capped);
     let request = json!({ "op": "authorize", "app": app, "risk": risk });
     let wait = crate::platform::instance::SCREEN_WAIT + Duration::from_secs(5);
     granted(ask_app(&request, wait), &w.app)
@@ -357,7 +358,7 @@ fn read_target(
     Option<Vec<gentle_core::screen_risk::Element>>,
     Option<gentle_core::screen_risk::Focus>,
 ) {
-    let (under, focus) = match *op {
+    match *op {
         Op::Click {
             window: Some(_),
             x,
@@ -369,25 +370,30 @@ fn read_target(
         } => (native::element_at(w, x, y), None),
         Op::Type { .. } | Op::Key { .. } => (None, native::focused_in(w)),
         _ => (None, None),
-    };
-    let under = under.map(|chain| chain.into_iter().map(capped).collect());
-    let focus = focus.map(|f| gentle_core::screen_risk::Focus {
-        element: capped(f.element),
-        default_button: f.default_button.map(capped),
-        ..f
-    });
-    (under, focus)
+    }
 }
 
-/// How much of an element's label reaches the risk check, the app and its
-/// dialog: a field's value can be a whole document.
+/// How much of a label reaches the app and its dialog: a field's value can
+/// be a whole document.
 const LABEL_CHARS: usize = 256;
 
-fn capped(mut element: gentle_core::screen_risk::Element) -> gentle_core::screen_risk::Element {
-    if let Some((at, _)) = element.label.char_indices().nth(LABEL_CHARS) {
-        element.label.truncate(at);
+fn capped(risk: gentle_core::screen_risk::Risk) -> gentle_core::screen_risk::Risk {
+    use gentle_core::screen_risk::Risk;
+    let cut = |mut label: String| {
+        if let Some((at, _)) = label.char_indices().nth(LABEL_CHARS) {
+            label.truncate(at);
+        }
+        label
+    };
+    match risk {
+        Risk::Press { role, label } => Risk::Press {
+            role,
+            label: cut(label),
+        },
+        Risk::DefaultButton { label } => Risk::DefaultButton { label: cut(label) },
+        Risk::SendField { label } => Risk::SendField { label: cut(label) },
+        Risk::Unreadable => Risk::Unreadable,
     }
-    element
 }
 
 /// The grant's epoch in the app's `answer` about `app`. No grant (or no
@@ -622,18 +628,21 @@ mod tests {
     }
 
     #[test]
-    fn read_labels_are_cut_so_a_document_never_travels_whole() {
-        use gentle_core::screen_risk::{Element, Role};
-        let document = Element {
-            role: Role::TextField,
-            label: "ñ".repeat(10_000),
-        };
-        assert_eq!(capped(document).label.chars().count(), LABEL_CHARS);
-        let short = Element {
+    fn the_whole_label_is_judged_but_only_its_start_travels() {
+        use gentle_core::screen_risk::{Act, Element, Risk, Role, assess};
+        // A risky word past the cut is still seen...
+        let label = format!("{} Send", "ñ".repeat(10_000));
+        let chain = [Element {
             role: Role::Button,
-            label: "Send".into(),
+            label,
+        }];
+        let risk = assess(Act::Click(Some(&chain))).expect("risky");
+        // ...and only the label's start reaches the app and its dialog.
+        let Risk::Press { label, .. } = capped(risk) else {
+            panic!("a press");
         };
-        assert_eq!(capped(short.clone()), short);
+        assert_eq!(label.chars().count(), LABEL_CHARS);
+        assert_eq!(capped(Risk::Unreadable), Risk::Unreadable);
     }
 
     #[test]
