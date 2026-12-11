@@ -5,8 +5,9 @@
 //! The grant lasts [`SESSION_MS`] and ends at once with Stop, the panic
 //! shortcut or its timeout; every end bumps the epoch, so input asked for
 //! under an earlier grant is refused. Yolo mode (skip risky-action
-//! confirmations for [`YOLO_MS`]) has its own switch; Stop leaves it on,
-//! panic turns it off. Ported from Gentle Dot's computer-control session.
+//! confirmations for [`YOLO_MS`]) has its own switch and ends with the
+//! grant, so a new grant always starts with confirmations on. Ported from
+//! Gentle Dot's computer-control session.
 
 use crate::screen_blocklist::{AppIdentity, blocked_reason};
 
@@ -60,11 +61,9 @@ impl Session {
     }
 
     /// Ends the grant; false when there was none to end.
-    pub fn end(&mut self, why: End) -> bool {
-        // Panic is the emergency stop, so it also turns yolo mode off.
-        if why == End::Panic {
-            self.yolo_ends_at = None;
-        }
+    pub fn end(&mut self, _why: End) -> bool {
+        // Yolo belongs to the grant: a new grant starts with confirmations on.
+        self.yolo_ends_at = None;
         if self.ends_at.take().is_none() {
             return false;
         }
@@ -335,15 +334,22 @@ mod tests {
     }
 
     #[test]
-    fn stop_keeps_yolo_but_panic_turns_it_off() {
+    fn every_end_of_the_grant_turns_yolo_off() {
+        for why in [End::Stopped, End::Panic] {
+            let mut session = Session::default();
+            session.grant(NOW);
+            session.set_yolo(true, NOW);
+            session.end(why);
+            assert!(!session.yolo(NOW), "{why:?}");
+            // The next grant starts with confirmations on.
+            session.grant(NOW + 1);
+            assert!(!session.yolo(NOW + 1), "{why:?}");
+        }
         let mut session = Session::default();
+        session.grant(NOW);
         session.set_yolo(true, NOW);
-        session.grant(NOW);
-        session.end(End::Stopped);
-        assert!(session.yolo(NOW));
-        session.grant(NOW);
-        session.end(End::Panic);
-        assert!(!session.yolo(NOW));
+        assert!(session.expire(NOW + SESSION_MS));
+        assert!(!session.yolo(NOW + SESSION_MS));
         // Panic with no grant still turns yolo off.
         session.set_yolo(true, NOW);
         assert!(!session.end(End::Panic));
