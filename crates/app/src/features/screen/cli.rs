@@ -256,15 +256,17 @@ fn drive_screen(launched: &Launched, op: &Op) -> Result<Value, Value> {
     } else {
         Some(authorize(&owner, op)?)
     };
-    let holds = epoch
-        .is_none_or(|epoch| ask_app(&json!({ "op": "holds", "epoch": epoch }), HOLDS_WAIT).is_ok());
-    if !holds {
-        return Err(stopped());
-    }
     native::input_ready().map_err(|e| error("permission", e))?;
     // Asking the user brought Gentle Shell forward: give the point back.
     if epoch.is_some() {
         let _ = native::focus(&owner);
+    }
+    // Stop or panic while asking or refocusing cut this click too; checked
+    // before the point, so the point is the last thing checked.
+    let holds = epoch
+        .is_none_or(|epoch| ask_app(&json!({ "op": "holds", "epoch": epoch }), HOLDS_WAIT).is_ok());
+    if !holds {
+        return Err(stopped());
     }
     // Only into the app approved: a window that came over the point meanwhile
     // gets nothing.
@@ -280,12 +282,6 @@ fn drive_screen(launched: &Launched, op: &Op) -> Result<Value, Value> {
     }
     if !there {
         return Err(input_error(COVERED.into()));
-    }
-    // Stop or panic during that wait cut this click too.
-    let holds = epoch
-        .is_none_or(|epoch| ask_app(&json!({ "op": "holds", "epoch": epoch }), HOLDS_WAIT).is_ok());
-    if !holds {
-        return Err(stopped());
     }
     let done = match *op {
         Op::Click { button, count, .. } => native::click(&screen, x, y, button, count),
