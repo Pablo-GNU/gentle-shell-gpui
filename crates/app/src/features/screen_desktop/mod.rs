@@ -21,6 +21,7 @@ use serde_json::Value;
 use crate::shared::language;
 
 mod notice;
+mod panic;
 
 pub use notice::title_button;
 
@@ -55,6 +56,7 @@ pub fn init(cx: &mut App) {
             cx.update_global::<DesktopControl, _>(|control, _| {
                 control.session.end(End::Stopped);
                 control.window = None;
+                panic::disarm();
             });
         }
     })
@@ -75,6 +77,7 @@ fn grant(window: &mut Window, cx: &mut App) {
         control.window = Some(window.window_handle());
     });
     notice::show(window, cx);
+    panic::arm(cx);
     // The title bar's button appears.
     cx.refresh_windows();
     tick(cx);
@@ -85,6 +88,7 @@ fn end(why: End, cx: &mut App) {
     cx.update_global::<DesktopControl, _>(|control, _| {
         control.session.end(why);
     });
+    panic::disarm();
     notice::ended(cx);
 }
 
@@ -114,6 +118,7 @@ fn tick(cx: &mut App) {
                     (control.session.is_active(now), control.session.yolo(now))
                 });
                 if !active {
+                    panic::disarm();
                     notice::ended(cx);
                 }
                 let go_on = active || yolo;
@@ -261,7 +266,9 @@ fn ask_grant(
 ) {
     let text = [
         language::text(cx, "screen_desktop.grant.title").into(),
-        language::text(cx, "screen_desktop.grant.description").into(),
+        language::text(cx, "screen_desktop.grant.description")
+            .replace("{keys}", panic::KEYS)
+            .into(),
         language::text(cx, "screen_desktop.grant.allow").into(),
         language::text(cx, "screen_desktop.grant.deny").into(),
     ];

@@ -3947,7 +3947,7 @@
   "remote.files_read_only": "{}'s files are read-only here. Edit, create, rename, move or delete them with this tab's agent or a terminal on {}.",
   "remote.files_only": "This tab's agent runs on {}. Its Files show that machine's, read-only, but its server doesn't run Git for this app, so Changes, Branches and history aren't available for it.",
   "screen_desktop.grant.title": "Let the agent control this computer?",
-  "screen_desktop.grant.description": "An agent wants to use your apps with the mouse and keyboard for 30 minutes. It never reaches password managers, system settings or Gentle Shell itself, and asks before anything that sends, pays or deletes. You can stop it at any time.",
+  "screen_desktop.grant.description": "An agent wants to use your apps with the mouse and keyboard for 30 minutes. It never reaches password managers, system settings or Gentle Shell itself, and asks before anything that sends, pays or deletes. Stop it at any time with {keys} or the button in the title bar.",
   "screen_desktop.grant.allow": "Allow for 30 minutes",
   "screen_desktop.grant.deny": "Don't allow",
   "screen_desktop.risk.title": "Allow this action?",
