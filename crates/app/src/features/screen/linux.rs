@@ -252,8 +252,9 @@ pub fn screen_window() -> Result<Window, String> {
 }
 
 /// The app at a point of the screen: going down from the root, the first
-/// window there that names its process (an app, a panel, the desktop);
-/// pid 1 and "Desktop" when none does.
+/// window there that names its process (an app, a panel, the desktop).
+/// None does (a native Wayland window, the bare root): an error, so input
+/// never goes where no app can be checked.
 pub fn window_at(at_x: f64, at_y: f64) -> Result<Window, String> {
     let d = connect()?;
     let pid_atom = d.atom("_NET_WM_PID")?;
@@ -305,16 +306,7 @@ pub fn window_at(at_x: f64, at_y: f64) -> Result<Window, String> {
             height: f64::from(geometry.height),
         });
     }
-    Ok(Window {
-        id: 0,
-        pid: 1,
-        app: "Desktop".into(),
-        title: String::new(),
-        x: 0.,
-        y: 0.,
-        width: f64::from(d.width),
-        height: f64::from(d.height),
-    })
+    Err("no app can be told at that point (a Wayland window, or no window): click inside a window instead".into())
 }
 
 /// A PNG of what the screen shows where `w` is.
