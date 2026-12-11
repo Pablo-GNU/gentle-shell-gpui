@@ -381,11 +381,14 @@ pub fn click(w: &Window, x: f64, y: f64, button: Button, count: u8) -> Result<()
 }
 
 /// Type `text` into the focused control, as Unicode key events.
+/// One character at a time, with a short pause after each: sent as one
+/// burst, apps such as Windows 11's Notepad drop some characters and
+/// repeat others ("eeeee zzzzz").
 pub fn type_text(_w: &Window, text: &str) -> Result<(), String> {
-    let mut inputs = Vec::new();
     for ch in text.chars() {
+        let mut inputs = Vec::new();
         match ch {
-            '\r' => {}
+            '\r' => continue,
             '\n' => press(&mut inputs, VK_RETURN),
             '\t' => press(&mut inputs, VK_TAB),
             _ => {
@@ -400,8 +403,10 @@ pub fn type_text(_w: &Window, text: &str) -> Result<(), String> {
                 }
             }
         }
+        send(&inputs)?;
+        std::thread::sleep(std::time::Duration::from_millis(8));
     }
-    send(&inputs)
+    Ok(())
 }
 
 /// Press the chord's modifiers, its key, then release in reverse.
