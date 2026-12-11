@@ -3960,5 +3960,6 @@
   "screen_desktop.notice.text": "El agente controla este equipo · {minutes} min",
   "screen_desktop.notice.stop": "Parar",
   "screen_desktop.notice.yolo_off": "Saltar confirmaciones 1 h",
-  "screen_desktop.notice.yolo_on": "Confirmaciones desactivadas · {minutes} min"
+  "screen_desktop.notice.yolo_on": "Confirmaciones desactivadas · {minutes} min",
+  "screen_desktop.panel.title": "Control del equipo"
 }

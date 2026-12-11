@@ -3960,5 +3960,6 @@
   "screen_desktop.notice.text": "The agent is controlling this computer · {minutes} min",
   "screen_desktop.notice.stop": "Stop",
   "screen_desktop.notice.yolo_off": "Skip confirmations for 1 h",
-  "screen_desktop.notice.yolo_on": "Confirmations off · {minutes} min"
+  "screen_desktop.notice.yolo_on": "Confirmations off · {minutes} min",
+  "screen_desktop.panel.title": "Desktop control"
 }

@@ -22,6 +22,8 @@ use crate::shared::language;
 
 mod notice;
 
+pub use notice::title_button;
+
 struct DesktopControl {
     session: Session,
     /// Times are milliseconds since this, so a clock change can't stretch
@@ -31,6 +33,8 @@ struct DesktopControl {
     window: Option<AnyWindowHandle>,
     /// Whether the once-a-second expiry check runs.
     ticking: bool,
+    /// Notices shown so far, so each hides after its own ten seconds.
+    notices: u64,
 }
 
 impl Global for DesktopControl {}
@@ -41,6 +45,7 @@ pub fn init(cx: &mut App) {
         started: Instant::now(),
         window: None,
         ticking: false,
+        notices: 0,
     });
     // The notice lives in one window: closing it ends the grant, so control
     // never runs unseen.
@@ -56,6 +61,13 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// Whether desktop control is on: the title bar shows its button then.
+pub fn active(cx: &App) -> bool {
+    // Absent where nothing set it up (a window built in a test): no control.
+    cx.try_global::<DesktopControl>()
+        .is_some_and(|control| control.session.is_active(control.now_ms()))
+}
+
 fn grant(window: &mut Window, cx: &mut App) {
     cx.update_global::<DesktopControl, _>(|control, _| {
         let now = control.now_ms();
@@ -63,6 +75,8 @@ fn grant(window: &mut Window, cx: &mut App) {
         control.window = Some(window.window_handle());
     });
     notice::show(window, cx);
+    // The title bar's button appears.
+    cx.refresh_windows();
     tick(cx);
 }
 
@@ -72,6 +86,7 @@ fn end(why: End, cx: &mut App) {
         control.session.end(why);
     });
     notice::hide(cx);
+    cx.refresh_windows();
 }
 
 fn set_yolo(on: bool, cx: &mut App) {
@@ -101,6 +116,7 @@ fn tick(cx: &mut App) {
                 });
                 if !active {
                     notice::hide(cx);
+                    cx.refresh_windows();
                 }
                 let go_on = active || yolo;
                 cx.global_mut::<DesktopControl>().ticking = go_on;
