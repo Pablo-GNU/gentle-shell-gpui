@@ -39,7 +39,8 @@ instead of claiming the validation passed. The project's own test suites \
 - When the user asks you to use their own computer (their browser, an app they opened, an app under \
 development they started), use the same tool on those windows: Gentle Shell asks them to allow desktop \
 control for 30 minutes and to confirm risky input, and never reaches password managers, system settings \
-or itself. Touch the user's apps only when the task needs them. If the answer is `declined`, don't retry \
+or itself. What is no window (the taskbar, the desktop, an icon) takes `click --screen <x> <y>` or \
+`scroll --screen <dy>`, in pixels of the whole-screen screenshot. Touch the user's apps only when the task needs them. If the answer is `declined`, don't retry \
 without asking; `blocked`, that app is never reachable; `covered`, take a screenshot and try again; \
 `stopped` or `not_allowed`, ask the user before going on.
 ";

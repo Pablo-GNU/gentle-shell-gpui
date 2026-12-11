@@ -60,7 +60,8 @@ fn answer(op: Op) -> Result<Value, Value> {
         Op::Screenshot { window, app, pid } => {
             if window.is_none() && app.is_none() && pid.is_none() {
                 let png = native::capture_screen().map_err(|e| error("failed", e))?;
-                return save(&png, None);
+                // In the units `--screen` points use (points on macOS).
+                return save(&png, native::screen_window().ok().as_ref());
             }
             let list = windows()?;
             let found = match window {
@@ -105,7 +106,9 @@ fn describe(w: &Window, launched: &Launched) -> Value {
 /// Click, type, key or scroll in a window of an app `launch` started, or,
 /// under the user's desktop-control grant, of any app the app allows.
 fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
-    let id = op.input_window().unwrap_or_default();
+    let Some(id) = op.input_window() else {
+        return drive_screen(launched, &op);
+    };
     let list = windows()?;
     let w = list
         .iter()
@@ -219,6 +222,74 @@ fn in_front(w: &Window, op: &Op) -> Result<Window, Value> {
             w.app
         ),
     ))
+}
+
+/// Click or scroll at a point of the whole screen (`--screen`): the taskbar,
+/// the desktop, an icon, any window. The app there gets the same rules as
+/// its windows: the blocklist, then desktop control (unless `launch` started
+/// it) with its confirmation.
+fn drive_screen(launched: &Launched, op: &Op) -> Result<Value, Value> {
+    let screen = native::screen_window().map_err(|e| error("failed", e))?;
+    let (x, y) = match *op {
+        Op::Click { x, y, .. } => (x, y),
+        Op::Scroll { x, y, .. } => (
+            x.unwrap_or(screen.width / 2.),
+            y.unwrap_or(screen.height / 2.),
+        ),
+        _ => {
+            return Err(error(
+                "bad_op",
+                "only click and scroll take a point of the screen",
+            ));
+        }
+    };
+    inside(&screen, x, y)?;
+    let owner = native::window_at(x, y).map_err(|e| error("failed", e))?;
+    if let Some(reason) = blocked(&owner) {
+        return Err(error(
+            "blocked",
+            format!("gentle-screen never drives {reason}"),
+        ));
+    }
+    let epoch = if launched.allows(owner.pid) {
+        None
+    } else {
+        Some(authorize(&owner, op)?)
+    };
+    let holds = epoch
+        .is_none_or(|epoch| ask_app(&json!({ "op": "holds", "epoch": epoch }), HOLDS_WAIT).is_ok());
+    if !holds {
+        return Err(stopped());
+    }
+    native::input_ready().map_err(|e| error("permission", e))?;
+    // Asking the user brought Gentle Shell forward: give the point back.
+    if epoch.is_some() {
+        let _ = native::focus(&owner);
+    }
+    // Only into the app approved: a window that came over the point meanwhile
+    // gets nothing.
+    let mut there = false;
+    for attempt in 0..5 {
+        there = native::window_at(x, y).is_ok_and(|now| now.pid == owner.pid);
+        if there {
+            break;
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if !there {
+        return Err(input_error(COVERED.into()));
+    }
+    let done = match *op {
+        Op::Click { button, count, .. } => native::click(&screen, x, y, button, count),
+        Op::Scroll { dy, .. } => native::scroll(&screen, x, y, dy),
+        _ => Ok(()),
+    };
+    done.map_err(input_error)?;
+    // Let the app react before the agent looks again.
+    std::thread::sleep(Duration::from_millis(200));
+    Ok(ok(json!({ "done": true })))
 }
 
 const STOPPED: &str = "desktop control ended";
@@ -339,7 +410,8 @@ fn save(png: &[u8], window: Option<&Window>) -> Result<Value, Value> {
         "path": path,
         "width": image.width(),
         "height": image.height(),
-        "window": window.map(|w| w.id),
+        // The whole screen (id 0) is no window.
+        "window": window.map(|w| w.id).filter(|id| *id != 0),
     })))
 }
 

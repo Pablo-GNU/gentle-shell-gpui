@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gentle_core::screen::{Button, Chord, Key, Window};
 use image::RgbaImage;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, STILL_ACTIVE};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, STILL_ACTIVE};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -38,13 +38,61 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetShellWindow,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT, SM_CXSCREEN,
-    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_RESTORE, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
+    GetShellWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+    WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
+
+/// The whole screen as a window: where `--screen` points live (the primary
+/// monitor's pixels, as the whole-screen capture).
+pub fn screen_window() -> Result<Window, String> {
+    dpi_aware();
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    Ok(Window {
+        id: 0,
+        pid: 0,
+        app: String::new(),
+        title: String::new(),
+        x: 0.,
+        y: 0.,
+        width: f64::from(width),
+        height: f64::from(height),
+    })
+}
+
+/// The top-level window at a point of the screen, the taskbar and the
+/// desktop (Explorer) included.
+pub fn window_at(x: f64, y: f64) -> Result<Window, String> {
+    dpi_aware();
+    let point = POINT {
+        x: x as i32,
+        y: y as i32,
+    };
+    let hwnd = unsafe { WindowFromPoint(point) };
+    if hwnd.is_invalid() {
+        // Nothing answers there, as on the UAC secure desktop.
+        return Err("nothing on screen answers at that point".into());
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(root, &mut rect) }.map_err(|e| e.to_string())?;
+    Ok(Window {
+        id: root.0 as usize as u64,
+        pid,
+        app: app_name(pid).unwrap_or_default(),
+        title: String::new(),
+        x: f64::from(rect.left),
+        y: f64::from(rect.top),
+        width: f64::from(rect.right - rect.left),
+        height: f64::from(rect.bottom - rect.top),
+    })
+}
 
 /// Visible, titled app windows, frontmost first.
 pub fn windows() -> Result<Vec<Window>, String> {
