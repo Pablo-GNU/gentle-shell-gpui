@@ -60,6 +60,7 @@ pub mod remote_machines;
 pub mod remote_path;
 pub mod remote_tab_close;
 pub mod screen;
+pub mod screen_blocklist;
 pub mod screen_desktop;
 pub mod scroll;
 pub mod session_stats;
