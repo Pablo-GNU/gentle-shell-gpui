@@ -58,6 +58,7 @@ pub fn init(cx: &mut App) {
         ticking: false,
         notices: 0,
     });
+    #[cfg(not(target_os = "linux"))]
     cx.observe_displays(|event, cx| {
         use gpui_kit::{DisplayChanges, DisplayEvent};
         if matches!(event, DisplayEvent::Changed { changes, .. } if !changes.contains(DisplayChanges::BOUNDS)) {
@@ -99,7 +100,11 @@ fn grant(window: &mut Window, cx: &mut App) {
     });
     notice::show(window, cx);
     panic::arm(cx);
-    indicator::show(cx);
+    indicator::show(
+        cx,
+        #[cfg(target_os = "linux")]
+        window.scale_factor(),
+    );
     // The title bar's button appears.
     cx.refresh_windows();
     tick(cx);

@@ -82,34 +82,65 @@ impl Render for Indicator {
 
 /// One overlay per display, not one per application window. Reconcile only
 /// when a display is attached, removed or resized during the grant.
-pub(super) fn show(cx: &mut App) {
+pub(super) fn show(cx: &mut App, #[cfg(target_os = "linux")] scale: f32) {
     close(cx);
     for display in cx.displays() {
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(display.bounds())),
-            display_id: Some(display.id()),
-            titlebar: None,
-            kind: WindowKind::PopUp,
-            window_background: WindowBackgroundAppearance::Transparent,
-            focus: false,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            ..Default::default()
-        };
-        let mut prepared = Ok(());
-        let handle = cx.open_window(options, |window, cx| {
-            prepared = desktop_indicator::prepare(window);
-            cx.new(|_| Indicator)
-        });
-        match (handle, prepared) {
-            (Err(error), _) => eprintln!("desktop indicator: {error}"),
-            (Ok(handle), Err(error)) => {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                eprintln!("desktop indicator: {error}");
-            }
-            (Ok(_), Ok(())) => {}
+        #[cfg(target_os = "linux")]
+        let monitors = desktop_indicator::monitors(display.as_ref(), scale);
+        #[cfg(not(target_os = "linux"))]
+        let monitors = [display.bounds()];
+        for bounds in monitors {
+            open(display.id(), bounds, cx);
         }
+    }
+}
+
+fn open(id: DisplayId, bounds: Bounds<Pixels>, cx: &mut App) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id: Some(id),
+        titlebar: None,
+        kind: WindowKind::PopUp,
+        window_background: WindowBackgroundAppearance::Transparent,
+        focus: false,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        ..Default::default()
+    };
+    let mut prepared = Ok(());
+    let handle = cx.open_window(options, |window, cx| {
+        #[cfg(target_os = "linux")]
+        {
+            let handle = window.window_handle();
+            let scale = window.scale_factor();
+            prepared = desktop_indicator::prepare(window, bounds).map(|changes| {
+                cx.spawn(async move |cx| {
+                    if changes.recv().await.is_ok() {
+                        cx.update(|cx| {
+                            // Only the first live overlay rebuilds the group.
+                            if super::active(cx) && cx.windows().contains(&handle) {
+                                show(cx, scale);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            prepared = desktop_indicator::prepare(window);
+        }
+        cx.new(|_| Indicator)
+    });
+    match (handle, prepared) {
+        (Err(error), _) => eprintln!("desktop indicator: {error}"),
+        (Ok(handle), Err(error)) => {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            eprintln!("desktop indicator: {error}");
+        }
+        (Ok(_), Ok(())) => {}
     }
 }
 

@@ -25,6 +25,8 @@ mod native;
 #[path = "windows.rs"]
 mod native;
 
+#[cfg(target_os = "linux")]
+pub(crate) use native::monitors;
 pub(crate) use native::prepare;
 // On Windows WindowFromPoint already skips layered click-through windows.
 // Never guess a target from rectangles beneath a window in the z-order.
