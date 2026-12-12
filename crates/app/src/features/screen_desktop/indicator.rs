@@ -67,15 +67,29 @@ impl Render for Indicator {
                     ),
             )
             .child(shortcut.debug_selector(|| "control-stop-keys".into()));
+        // Paint inward so the accent stays visible even when the OS clips
+        // the outermost pixels. Keep the center transparent and the hint on top.
+        let accent = ui::accent();
+        let depth = px(36.);
+        let edge = |angle| {
+            div().absolute().bg(linear_gradient(
+                angle,
+                linear_color_stop(accent, 0.1),
+                linear_color_stop(accent.opacity(0.), 1.),
+            ))
+        };
         div()
             .debug_selector(|| "control-frame".into())
             .size_full()
-            .border(px(3.))
-            .border_color(ui::accent())
+            .relative()
             .p_3()
             .flex()
             .items_start()
             .justify_center()
+            .child(edge(180.).top_0().left_0().w_full().h(depth))
+            .child(edge(0.).bottom_0().left_0().w_full().h(depth))
+            .child(edge(90.).top_0().left_0().h_full().w(depth))
+            .child(edge(270.).top_0().right_0().h_full().w(depth))
             .child(banner)
     }
 }
@@ -211,6 +225,40 @@ mod tests {
             "control-key-K"
         };
         assert!(cx.debug_bounds(current).is_some());
+    }
+
+    #[gpui_kit::test]
+    fn the_accent_fades_inward_from_all_four_display_edges(cx: &mut TestAppContext) {
+        use gpui_kit::{Bounds, linear_color_stop, linear_gradient, point};
+
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|_, _| super::Indicator);
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            let quads = window.painted_quads();
+            let accent = super::ui::accent();
+            for (angle, x, y, width, height) in [
+                (180., 0., 0., 1440., 36.),
+                (0., 0., 864., 1440., 36.),
+                (90., 0., 0., 36., 900.),
+                (270., 1404., 0., 36., 900.),
+            ] {
+                let expected = Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+                    .scale(window.scale_factor());
+                let fade = linear_gradient(
+                    angle,
+                    linear_color_stop(accent, 0.1),
+                    linear_color_stop(accent.opacity(0.), 1.),
+                );
+                assert!(
+                    quads
+                        .iter()
+                        .any(|q| q.bounds == expected && q.background == fade),
+                    "no inward accent fade at {x},{y} ({angle} degrees)"
+                );
+            }
+        });
     }
 
     #[gpui_kit::test]
