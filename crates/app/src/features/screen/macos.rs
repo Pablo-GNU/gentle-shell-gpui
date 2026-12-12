@@ -530,7 +530,7 @@ pub fn scroll(w: &Window, x: f64, y: f64, dy: f64) -> Result<(), String> {
 }
 
 /// The virtual key code of `key` on an ANSI keyboard.
-fn keycode(key: Key) -> Option<u16> {
+pub(crate) fn keycode(key: Key) -> Option<u16> {
     Some(match key {
         Key::Enter => 0x24,
         Key::Tab => 0x30,

@@ -759,7 +759,17 @@ pub fn key(_: &Window, chord: &Chord) -> Result<(), String> {
             held.push(code);
         }
     }
-    let sym = match chord.key {
+    let sym = keysym(chord.key);
+    let tapped = keyboard.tap(&d, sym, m.shift);
+    for code in held.into_iter().rev() {
+        d.press(code, false)?;
+    }
+    tapped?;
+    d.sync()
+}
+
+pub(crate) fn keysym(key: Key) -> u32 {
+    match key {
         Key::Char(c) => char_keysym(c),
         Key::Enter => 0xff0d,
         Key::Tab => 0xff09,
@@ -776,13 +786,7 @@ pub fn key(_: &Window, chord: &Chord) -> Result<(), String> {
         Key::PageUp => 0xff55,
         Key::PageDown => 0xff56,
         Key::F(n) => 0xffbe + u32::from(n.max(1)) - 1,
-    };
-    let tapped = keyboard.tap(&d, sym, m.shift);
-    for code in held.into_iter().rev() {
-        d.press(code, false)?;
     }
-    tapped?;
-    d.sync()
 }
 
 const SHIFT_L: u32 = 0xffe1;

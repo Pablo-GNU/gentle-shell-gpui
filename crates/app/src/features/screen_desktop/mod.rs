@@ -24,6 +24,15 @@ mod notice;
 mod panic;
 
 pub use notice::title_button;
+pub(crate) use panic::keymap_changed;
+
+/// The stop shortcut pressed inside the app (the keymap's action): the
+/// same panic stop the watcher gives from other apps.
+pub(crate) fn stop_pressed(cx: &mut App) {
+    if active(cx) {
+        end(End::Panic, cx);
+    }
+}
 
 struct DesktopControl {
     session: Session,
@@ -264,11 +273,16 @@ fn ask_grant(
     cx: &mut App,
     answered: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) {
+    // The text names the stop shortcut as the keymap has it now; with none
+    // that works from other apps it says so instead of promising one.
+    let description = if panic::is_set(cx) {
+        language::text(cx, "screen_desktop.grant.description").replace("{keys}", &panic::label(cx))
+    } else {
+        language::text(cx, "screen_desktop.grant.description_no_shortcut")
+    };
     let text = [
         language::text(cx, "screen_desktop.grant.title").into(),
-        language::text(cx, "screen_desktop.grant.description")
-            .replace("{keys}", panic::KEYS)
-            .into(),
+        description.into(),
         language::text(cx, "screen_desktop.grant.allow").into(),
         language::text(cx, "screen_desktop.grant.deny").into(),
     ];
