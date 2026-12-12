@@ -3963,6 +3963,7 @@
   "screen_desktop.risk.unreadable": "In {app}, the agent wants to act on something Gentle Shell can't read, so it can't tell whether it sends, pays or deletes.",
   "screen_desktop.risk.allow": "Allow",
   "screen_desktop.risk.deny": "Don't allow",
+  "screen_desktop.indicator.title": "Gentle-Shell is controlling your PC",
   "screen_desktop.notice.text": "The agent is controlling this computer · {minutes} min",
   "screen_desktop.notice.stop": "Stop",
   "screen_desktop.notice.yolo_off": "Skip confirmations for 1 h",

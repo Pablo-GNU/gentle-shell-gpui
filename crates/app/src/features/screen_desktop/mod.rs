@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::shared::language;
 
+mod indicator;
 mod notice;
 mod panic;
 
@@ -57,6 +58,16 @@ pub fn init(cx: &mut App) {
         ticking: false,
         notices: 0,
     });
+    cx.observe_displays(|event, cx| {
+        use gpui_kit::{DisplayChanges, DisplayEvent};
+        if matches!(event, DisplayEvent::Changed { changes, .. } if !changes.contains(DisplayChanges::BOUNDS)) {
+            return;
+        }
+        if active(cx) {
+            indicator::show(cx);
+        }
+    })
+    .detach();
     // The notice lives in one window: closing it ends the grant, so control
     // never runs unseen.
     cx.on_window_closed(|cx, closed| {
@@ -67,6 +78,7 @@ pub fn init(cx: &mut App) {
                 control.window = None;
                 panic::disarm();
             });
+            indicator::close(cx);
         }
     })
     .detach();
@@ -87,6 +99,7 @@ fn grant(window: &mut Window, cx: &mut App) {
     });
     notice::show(window, cx);
     panic::arm(cx);
+    indicator::show(cx);
     // The title bar's button appears.
     cx.refresh_windows();
     tick(cx);
@@ -98,6 +111,7 @@ fn end(why: End, cx: &mut App) {
         control.session.end(why);
     });
     panic::disarm();
+    indicator::close(cx);
     notice::ended(cx);
 }
 
@@ -128,6 +142,7 @@ fn tick(cx: &mut App) {
                 });
                 if !active {
                     panic::disarm();
+                    indicator::close(cx);
                     notice::ended(cx);
                 }
                 let go_on = active || yolo;

@@ -5,6 +5,7 @@
 //! Recording permission, input needs Accessibility; both are granted to the
 //! app the agent runs in (Gentle Shell), which macOS asks about once.
 
+use crate::platform::desktop_indicator;
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, CFTypeID, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -284,6 +285,11 @@ fn list_windows(options: CGWindowListOption, apps_only: bool) -> Result<Vec<Wind
         ) else {
             continue;
         };
+        // Gentle Shell's own click-through indicator is nobody's window.
+        if desktop_indicator::is_overlay(number(unsafe { kCGWindowLayer }).unwrap_or(0), pid as u32)
+        {
+            continue;
+        }
         let Some(bounds) = info
             .find(key(unsafe { kCGWindowBounds }))
             .and_then(|v| v.downcast::<CFDictionary>())
