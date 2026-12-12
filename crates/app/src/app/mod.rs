@@ -518,7 +518,7 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
     }
     cx.set_global(LoadedKeymap(user));
     // The desktop-control stop watcher reads its keys from what was bound.
-    crate::features::screen_desktop::keymap_changed(cx);
+    crate::features::screen_desktop::keymap_changed(&bound_keys(cx), cx);
     messages
 }
 

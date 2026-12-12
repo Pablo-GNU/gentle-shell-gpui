@@ -39,22 +39,24 @@ impl Global for StopKeys {}
 
 /// Read the stop keys from the keymap just bound; a grant already on
 /// watches the new ones from now on.
-pub(crate) fn keymap_changed(cx: &mut App) {
-    let live = crate::app::live_keymap(cx);
-    let row = keymap::rows(&[STOP_ACTION.to_string()], &live.defaults, &live.user)
-        .into_iter()
-        .next();
+pub(crate) fn keymap_changed(bindings: &[keymap::DefaultKey], cx: &mut App) {
     // Only keys that work wherever focus is can stop another app's input.
     let mut keys = StopKeys {
         stop: Vec::new(),
         shown: None,
         bound: false,
     };
-    for key in row
-        .iter()
-        .flat_map(|row| &row.keys)
-        .filter(|key| key.context.is_none())
-    {
+    // Use the accepted GPUI bindings after unbinds, not the file's raw
+    // entries. A later global action on the same chord takes precedence.
+    for (index, key) in bindings.iter().enumerate() {
+        if key.action != STOP_ACTION
+            || key.context.is_some()
+            || bindings[index + 1..]
+                .iter()
+                .any(|later| later.context.is_none() && keymap::same_keys(&later.keys, &key.keys))
+        {
+            continue;
+        }
         keys.bound = true;
         if let Some(chord) = chord::parse_chord(&key.keys)
             && !keys.stop.contains(&chord)
@@ -160,6 +162,44 @@ mod tests {
 
     use super::{chords, is_set, label};
     use crate::app::bind_keys_from;
+
+    #[gpui::test]
+    fn rejected_override_keeps_the_default_stop(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            let messages = bind_keys_from(
+                keymap::parse(
+                    r#"{"bindings":[{"keys":"ctrl-alt-escape","action":"gentle::MissingAction"}]}"#,
+                ),
+                cx,
+            );
+            assert!(!messages.is_empty());
+            assert_eq!(
+                chords(cx),
+                vec![super::chord::parse_chord(super::DEFAULT_STOP).unwrap()]
+            );
+            assert_eq!(label(cx), super::display(super::DEFAULT_STOP));
+        });
+    }
+
+    #[gpui::test]
+    fn later_unbind_removes_the_global_stop(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            bind_keys_from(
+                keymap::parse(
+                    r#"{"bindings":[
+                {"keys":"ctrl-alt-escape","action":null},
+                {"keys":"ctrl-alt-k","action":"gentle::StopDesktopControl"},
+                {"keys":"ctrl-alt-k","action":null}
+            ]}"#,
+                ),
+                cx,
+            );
+            assert!(chords(cx).is_empty());
+            assert!(!is_set(cx));
+        });
+    }
 
     /// The watcher follows the keymap: the default, a user's change, an
     /// unbound action and a binding it can't read each end up in the label
