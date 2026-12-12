@@ -1,6 +1,6 @@
 //! Windows pointer refinement policy, independent of the UI Automation client.
 
-use super::{Element, Role, risky_click, risky_word};
+use super::{Element, Role, risky_click};
 
 const MAX_DEPTH: usize = 8;
 const MAX_CHILDREN: usize = 64;
@@ -21,7 +21,7 @@ pub fn refine_container<N>(
         return None;
     }
     let mut path = Vec::new();
-    let mut concrete = false;
+    let mut resolved = false;
     let mut remaining = MAX_CHILDREN;
     loop {
         let mut hit = None;
@@ -44,27 +44,21 @@ pub fn refine_container<N>(
             return None;
         }
         let (element, known) = read_hit(&child)?;
-        concrete = known && !element.label.is_empty();
-        path.push(element);
+        resolved = known && !element.label.is_empty();
+        // Keep the hit first: a text child can name an otherwise unnamed
+        // button. Stop before a deeper read can erase a detected risk.
+        path.insert(0, element);
+        if risky_click(&path).is_some() {
+            resolved = true;
+            break;
+        }
         root = child;
     }
-    if !concrete {
+    if !resolved {
         return None;
     }
-    path.reverse();
     path.extend(original);
 
-    // The usual click rule only reads through the nearest pressable. If
-    // refinement would hide risky context beyond that, still ask the user.
-    let context = path
-        .iter()
-        .map(|element| element.label.as_str())
-        .filter(|label| !label.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if risky_word(&context).is_some() && risky_click(&path).is_none() {
-        return None;
-    }
     Some(path)
 }
 
@@ -215,24 +209,57 @@ mod tests {
             })
         );
 
-        // Non-pressable context is not itself a Press, but must not be lost
-        // when the ordinary rule stops at the nearer button.
+        // A text child below the button must not erase the detected action.
+        let with_text = [
+            nodes[0],
+            node(Role::Button, "Pay now", &[2]),
+            node(Role::Other, "", &[]),
+        ];
+        assert_eq!(
+            risk(resolve(&with_text, &[], None).as_deref()),
+            risk(Some(&chain))
+        );
+
+        // A nearer harmless control must not mask known risk in its context.
         nodes[1].label = "Continue";
         nodes[0].label = "Delete account";
         assert_eq!(
             risk(resolve(&nodes, &[], None).as_deref()),
-            Some(Risk::Unreadable)
+            Some(Risk::Press {
+                role: Role::Container,
+                label: "Delete account".into()
+            })
         );
         nodes[0].label = "";
         let ancestor = node(Role::Button, "Send", &[]).element();
         assert_eq!(
             risk(resolve(&nodes, &[ancestor], None).as_deref()),
-            Some(Risk::Unreadable)
+            Some(Risk::Press {
+                role: Role::Button,
+                label: "Send".into()
+            })
         );
     }
 
     #[test]
-    fn unresolved_or_incomplete_hits_still_ask() {
+    fn raw_text_inside_an_unnamed_send_button_keeps_the_risk() {
+        let nodes = [
+            node(Role::Container, "", &[1]),
+            node(Role::Button, "", &[2]),
+            node(Role::Other, "Send", &[]),
+        ];
+        let chain = resolve(&nodes, &[], None).unwrap_or_else(|| vec![nodes[0].element()]);
+        assert_eq!(
+            risk(Some(&chain)),
+            Some(Risk::Press {
+                role: Role::Button,
+                label: "Send".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn unresolved_or_incomplete_hits_do_not_invent_risk() {
         let root = node(Role::Container, "", &[1]);
         let button = node(Role::Button, "Open", &[]);
         for hit in [
@@ -253,11 +280,12 @@ mod tests {
             node(Role::Button, "", &[]),
         ] {
             let chain = resolve(&[root, hit], &[], None);
-            assert_eq!(risk(chain.as_deref()), Some(Risk::Unreadable));
+            assert!(chain.is_none());
+            assert_eq!(risk(chain.as_deref()), None);
         }
         assert_eq!(
             risk(resolve(&[root, button], &[], Some(1)).as_deref()),
-            Some(Risk::Unreadable)
+            None
         );
         let unknown_inner = [
             root,
@@ -276,10 +304,7 @@ mod tests {
         ];
         let cycle = [node(Role::Container, "", &[0])];
         for tree in [&unknown_inner[..], &overlap, &unmeasurable, &cycle] {
-            assert_eq!(
-                risk(resolve(tree, &[], None).as_deref()),
-                Some(Risk::Unreadable)
-            );
+            assert_eq!(risk(resolve(tree, &[], None).as_deref()), None);
         }
     }
 
@@ -295,9 +320,6 @@ mod tests {
         ];
         tree[0] = node(Role::Container, "", &siblings);
         tree[1] = node(Role::Button, "Open", &[]);
-        assert_eq!(
-            risk(resolve(&tree, &[], None).as_deref()),
-            Some(Risk::Unreadable)
-        );
+        assert_eq!(resolve(&tree, &[], None), None);
     }
 }

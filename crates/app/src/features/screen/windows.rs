@@ -110,45 +110,55 @@ pub fn window_at(x: f64, y: f64) -> Result<Window, String> {
 }
 
 /// The accessibility element under `x`, `y` (screen pixels) and its
-/// same-process ancestors, nearest first. Refine a container hit only when
-/// Raw View identifies one concrete control. `None` asks the user.
+/// up to eight same-process ancestors, nearest first. Keep any known
+/// risk signals even if we cannot refine the hit further.
 pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
     dpi_aware();
     let point = POINT {
         x: x as i32,
         y: y as i32,
     };
-    // The newer class supports the timeout interface needed for Raw View.
+    // Only attempt Raw View refinement with UIA timeouts in place.
     with_automation(&CUIAutomation8, |automation, bounded| {
         // SAFETY: the client is live in this thread's COM apartment.
         let hit = unsafe { automation.ElementFromPoint(point) }.ok()?;
         if !belongs_to(&hit, w.pid)? {
             return None;
         }
-        // SAFETY: the client is live in this thread's COM apartment.
-        let walker = unsafe { automation.ControlViewWalker() }.ok()?;
         let mut chain = vec![read_element(&hit)?.0];
+        // SAFETY: the client is live in this thread's COM apartment.
+        let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+            return Some(chain);
+        };
         let mut current = hit.clone();
         let mut complete = false;
         for _ in 0..8 {
-            let Some(parent) = parent_element(&walker, &current).ok()? else {
-                complete = true;
+            let parent = match parent_element(&walker, &current) {
+                Ok(Some(parent)) => parent,
+                Ok(None) => {
+                    complete = true;
+                    break;
+                }
+                Err(_) => break,
+            };
+            match belongs_to(&parent, w.pid) {
+                Some(true) => {}
+                Some(false) => {
+                    complete = true;
+                    break;
+                }
+                None => break,
+            }
+            let Some((element, _)) = read_element(&parent) else {
                 break;
             };
-            if !belongs_to(&parent, w.pid)? {
-                complete = true;
-                break;
-            }
-            chain.push(read_element(&parent)?.0);
+            chain.push(element);
             current = parent;
         }
-        if chain[0].role != Role::Container {
+        if chain[0].role != Role::Container || !bounded || !complete {
             return Some(chain);
         }
-        if !bounded || !complete {
-            return None;
-        }
-        refine_at(automation, hit, chain, point, w.pid)
+        refine_at(automation, hit, chain.clone(), point, w.pid).or(Some(chain))
     })
 }
 
@@ -219,7 +229,7 @@ fn refine_at(
 }
 
 /// `w`'s app's focused element and whether it is the default button.
-/// `None` when it can't be read (asks the user).
+/// `None` when it can't be read.
 pub fn focused_in(w: &Window) -> Option<Focus> {
     with_automation(&CUIAutomation, |automation, _| {
         // SAFETY: the client is live in this thread's COM apartment.
@@ -228,22 +238,20 @@ pub fn focused_in(w: &Window) -> Option<Focus> {
             return None;
         }
         let (element, _) = read_element(&current)?;
-        let legacy = current_pattern::<IUIAutomationLegacyIAccessiblePattern>(
+        // Optional default-button metadata must not discard a known target.
+        let is_default_button = current_pattern::<IUIAutomationLegacyIAccessiblePattern>(
             &current,
             UIA_LegacyIAccessiblePatternId,
         )
-        .ok()?;
-        let is_default_button = match legacy {
-            // SAFETY: the pattern is live in this thread's COM apartment.
-            Some(legacy) => unsafe { legacy.CurrentState() }.ok()? & STATE_SYSTEM_DEFAULT != 0,
-            None => false,
-        };
+        .ok()
+        .flatten()
+        // SAFETY: the pattern is live in this thread's COM apartment.
+        .and_then(|legacy| unsafe { legacy.CurrentState() }.ok())
+        .is_some_and(|state| state & STATE_SYSTEM_DEFAULT != 0);
         Some(Focus {
             element,
             is_default_button,
             default_button: None,
-            // UI Automation has no window default button to read.
-            default_unknown: true,
         })
     })
 }
@@ -360,7 +368,7 @@ fn with_automation<T>(
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(class, None, CLSCTX_INPROC_SERVER) }.ok()?;
     // A hung or paused app can't stall the read for UIA's default seconds:
-    // past half a second it fails, which counts as unreadable (asks).
+    // past half a second the read fails.
     let bounded = if let Ok(client) = automation.cast::<IUIAutomation2>() {
         // SAFETY: the client is live in this thread's COM apartment.
         let (connection, transaction) = unsafe {

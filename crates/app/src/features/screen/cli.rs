@@ -339,7 +339,7 @@ fn authorize(w: &Window, op: &Op) -> Result<u64, Value> {
         id: native::app_id(w),
         name: w.app.clone(),
     };
-    // What the platform reader sees at the target; unread counts as risky.
+    // The grant is required even if the reader finds no risk signal.
     let (under, focus) = read_target(w, op);
     // Judged on the whole labels; only the reason's start travels.
     let risk = op_risk(op, under.as_deref(), focus.as_ref()).map(capped);

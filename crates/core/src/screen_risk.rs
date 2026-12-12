@@ -1,7 +1,7 @@
 //! Which desktop-control inputs need the user's confirmation first: a click
-//! or key that presses something that sends, pays or deletes, Return in a
-//! message composer, and anything aimed at an element nobody could read
-//! (fails closed). Ported from Gentle Dot's risk rules, with neutral roles
+//! or key that activates a detected risky action, or Return in a message
+//! composer. Missing accessibility data is not itself a risk signal.
+//! Ported from Gentle Dot's risk rules, with neutral roles
 //! the platform readers (macOS AX, Windows UI Automation, Linux AT-SPI) map
 //! theirs to, and a structured [`Risk`] the app words in the user's language.
 
@@ -76,9 +76,6 @@ pub struct Focus {
     pub element: Element,
     pub is_default_button: bool,
     pub default_button: Option<Element>,
-    /// The reader can't tell the window's default button: Return outside
-    /// a button may press one, so it asks.
-    pub default_unknown: bool,
 }
 
 /// An input, with what the reader could see of its target (`None`: nothing).
@@ -106,7 +103,7 @@ pub enum Risk {
     DefaultButton { label: String },
     /// Return in a field where it may send (a risky or message-like field).
     SendField { label: String },
-    /// Nobody could read what it reaches.
+    /// Older CLI clients can still send an explicit unreadable risk over IPC.
     Unreadable,
 }
 
@@ -142,27 +139,48 @@ impl Element {
 /// A pressable element in `chain` (the one under the point or an ancestor)
 /// whose own text, or the text of the elements inside it, is risky.
 fn risky_click(chain: &[Element]) -> Option<Risk> {
-    let pressable = chain.iter().position(Element::is_pressable)?;
-    let label = chain[..=pressable]
-        .iter()
-        .map(|e| e.label.trim())
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    risky_word(&label).map(|_| Risk::Press {
-        role: chain[pressable].role,
-        label,
+    if let Some(pressable) = chain.iter().position(Element::is_pressable) {
+        let label = chain[..=pressable]
+            .iter()
+            .map(|e| e.label.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if risky_word(&label).is_some() {
+            return Some(Risk::Press {
+                role: chain[pressable].role,
+                label,
+            });
+        }
+    }
+
+    // A neutral inner control can sit inside a risky action, for example
+    // "Continue" in a "Delete account" group. Keep that evidence.
+    chain.iter().find_map(|element| {
+        if !element.is_pressable() && element.role != Role::Container {
+            return None;
+        }
+        let label = element.label.trim();
+        risky_word(label).map(|_| Risk::Press {
+            role: element.role,
+            label: label.to_string(),
+        })
     })
 }
 
 /// Space presses the focused button; in a field it only types a space.
 fn risky_space(focus: &Focus) -> Option<Risk> {
     let element = &focus.element;
-    let label = element.label.trim().to_string();
+    if !focus.is_default_button && !element.is_pressable() {
+        return None;
+    }
+    let label = element.label.trim();
+    risky_word(label)?;
+    let label = label.to_string();
     if focus.is_default_button {
         return Some(Risk::DefaultButton { label });
     }
-    (element.is_pressable() && risky_word(&label).is_some()).then_some(Risk::Press {
+    Some(Risk::Press {
         role: element.role,
         label,
     })
@@ -181,9 +199,6 @@ fn risky_return(focus: &Focus) -> Option<Risk> {
             label: label.to_string(),
         });
     }
-    if focus.default_unknown && !element.is_pressable() {
-        return Some(Risk::Unreadable);
-    }
     let default = focus.default_button.as_ref()?.label.trim();
     risky_word(default).map(|_| Risk::DefaultButton {
         label: default.to_string(),
@@ -193,23 +208,15 @@ fn risky_return(focus: &Focus) -> Option<Risk> {
 /// Why `act` needs a confirmation, or `None` when it doesn't.
 pub fn assess(act: Act<'_>) -> Option<Risk> {
     match act {
-        // Only a container under the point: the control there is unknown.
-        Act::Click(Some(chain)) if chain.first().is_some_and(|e| e.role == Role::Container) => {
-            Some(Risk::Unreadable)
-        }
-        Act::Click(chain) => chain.map_or(Some(Risk::Unreadable), risky_click),
-        Act::Return(focus) => focus.map_or(Some(Risk::Unreadable), risky_return),
-        Act::Space(focus) => focus.map_or(Some(Risk::Unreadable), risky_space),
+        Act::Click(chain) => risky_click(chain?),
+        Act::Return(focus) => risky_return(focus?),
+        Act::Space(focus) => risky_space(focus?),
         Act::Type(text, focus) => {
-            let newline = text.contains('\n');
-            let space = text.contains(' ');
-            match focus {
-                None => (newline || space).then_some(Risk::Unreadable),
-                Some(focus) => newline
-                    .then(|| risky_return(focus))
-                    .flatten()
-                    .or_else(|| space.then(|| risky_space(focus)).flatten()),
-            }
+            let focus = focus?;
+            text.contains('\n')
+                .then(|| risky_return(focus))
+                .flatten()
+                .or_else(|| text.contains(' ').then(|| risky_space(focus)).flatten())
         }
         Act::Other => None,
     }
@@ -217,7 +224,7 @@ pub fn assess(act: Act<'_>) -> Option<Risk> {
 
 /// The risk of a `gentle-screen` input op, given what the platform reader
 /// saw: the element under the click point (then its ancestors) and the
-/// focused element. `None` for what it couldn't read, which fails closed.
+/// focused element. `None` gives no evidence about the target.
 /// Keys: Return or Space in any chord (`ctrl+enter` sends too) are checked.
 pub fn op_risk(
     op: &crate::screen::Op,
@@ -273,14 +280,22 @@ mod tests {
     #[test]
     fn clicking_a_risky_button_menu_item_or_link_is_risky() {
         for role in [Role::Button, Role::MenuItem, Role::Link] {
-            let chain = [element(role, "Delete account")];
-            assert_eq!(
-                assess(Act::Click(Some(&chain))),
-                Some(Risk::Press {
-                    role,
-                    label: "Delete account".into()
-                })
-            );
+            for label in [
+                "Delete account",
+                "Enviar correo",
+                "Comprar",
+                "Pagar",
+                "Transferir",
+            ] {
+                let chain = [element(role, label)];
+                assert_eq!(
+                    assess(Act::Click(Some(&chain))),
+                    Some(Risk::Press {
+                        role,
+                        label: label.into()
+                    })
+                );
+            }
         }
     }
 
@@ -311,12 +326,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_target_needs_a_confirmation() {
-        assert_eq!(assess(Act::Click(None)), Some(Risk::Unreadable));
-        assert_eq!(assess(Act::Return(None)), Some(Risk::Unreadable));
-        assert_eq!(assess(Act::Space(None)), Some(Risk::Unreadable));
-        assert_eq!(assess(Act::Type("hi\n", None)), Some(Risk::Unreadable));
-        assert_eq!(assess(Act::Type("hi there", None)), Some(Risk::Unreadable));
+    fn unreadable_controls_alone_do_not_require_confirmation() {
+        assert_eq!(assess(Act::Click(None)), None);
+        assert_eq!(assess(Act::Return(None)), None);
+        assert_eq!(assess(Act::Space(None)), None);
+        assert_eq!(assess(Act::Type("hi\n", None)), None);
+        assert_eq!(assess(Act::Type("hi there", None)), None);
     }
 
     #[test]
@@ -332,21 +347,20 @@ mod tests {
     }
 
     #[test]
-    fn return_on_the_default_button_is_risky() {
-        let f = Focus {
-            element: element(Role::Button, "OK"),
+    fn a_focused_default_button_needs_a_risky_label() {
+        let mut f = Focus {
+            element: element(Role::Button, "Search"),
             is_default_button: true,
-            default_button: None,
-            default_unknown: false,
+            ..Focus::default()
         };
-        assert_eq!(
-            assess(Act::Return(Some(&f))),
-            Some(Risk::DefaultButton { label: "OK".into() })
-        );
-        assert_eq!(
-            assess(Act::Space(Some(&f))),
-            Some(Risk::DefaultButton { label: "OK".into() })
-        );
+        assert_eq!(assess(Act::Return(Some(&f))), None);
+        assert_eq!(assess(Act::Space(Some(&f))), None);
+        f.element.label = "Pay".into();
+        let pay = Some(Risk::DefaultButton {
+            label: "Pay".into(),
+        });
+        assert_eq!(assess(Act::Return(Some(&f))), pay);
+        assert_eq!(assess(Act::Space(Some(&f))), pay);
     }
 
     #[test]
@@ -386,7 +400,6 @@ mod tests {
             element: element(Role::TextField, "Name"),
             is_default_button: false,
             default_button: Some(element(Role::Button, "Submit")),
-            default_unknown: false,
         };
         assert_eq!(
             assess(Act::Return(Some(&f))),
@@ -443,23 +456,15 @@ mod op_tests {
     }
 
     #[test]
-    fn unread_clicks_and_submitting_keys_fail_closed() {
-        assert_eq!(
-            op_risk(&op("click 1 10 10"), None, None),
-            Some(Risk::Unreadable)
-        );
-        assert_eq!(
-            op_risk(&op("key 1 tab enter"), None, None),
-            Some(Risk::Unreadable)
-        );
-        assert_eq!(
-            op_risk(&op("key 1 ctrl+enter"), None, None),
-            Some(Risk::Unreadable)
-        );
-        assert_eq!(
-            op_risk(&op("key 1 space"), None, None),
-            Some(Risk::Unreadable)
-        );
+    fn unread_clicks_and_keys_do_not_imply_risk() {
+        for line in [
+            "click 1 10 10",
+            "key 1 tab enter",
+            "key 1 ctrl+enter",
+            "key 1 space",
+        ] {
+            assert_eq!(op_risk(&op(line), None, None), None, "{line}");
+        }
     }
 
     #[test]
@@ -507,11 +512,11 @@ mod reader_gap_tests {
     }
 
     #[test]
-    fn a_click_that_only_reaches_a_container_is_unreadable() {
+    fn a_container_alone_does_not_require_confirmation() {
         // A window, pane or group under the point: the real control is unknown
         // (custom-drawn, or a web view whose tree isn't built yet).
         let window = [element(Role::Container, "Chat — Slack")];
-        assert_eq!(assess(Act::Click(Some(&window))), Some(Risk::Unreadable));
+        assert_eq!(assess(Act::Click(Some(&window))), None);
         // Plain text in a container still isn't risky.
         let text = [
             element(Role::Other, "Delete"),
@@ -521,25 +526,27 @@ mod reader_gap_tests {
     }
 
     #[test]
-    fn return_in_a_field_asks_when_the_default_button_is_unknown() {
-        let field = Focus {
-            element: element(Role::TextField, "Card number"),
-            default_unknown: true,
+    fn enter_without_a_known_default_uses_the_focused_field() {
+        for label in [
+            "Address and search bar google.com",
+            "Buscar perros con calcetines",
+        ] {
+            let field = Focus {
+                element: element(Role::TextField, label),
+                ..Focus::default()
+            };
+            assert_eq!(assess(Act::Return(Some(&field))), None);
+            assert_eq!(assess(Act::Type("two words\n", Some(&field))), None);
+        }
+        let message = Focus {
+            element: element(Role::TextField, "Mensaje"),
             ..Focus::default()
         };
-        assert_eq!(assess(Act::Return(Some(&field))), Some(Risk::Unreadable));
-        // Known to have no risky default: as before.
-        let known = Focus {
-            default_unknown: false,
-            ..field.clone()
-        };
-        assert_eq!(assess(Act::Return(Some(&known))), None);
-        // A button's own Return is judged by the button.
-        let button = Focus {
-            element: element(Role::Button, "Open"),
-            default_unknown: true,
-            ..Focus::default()
-        };
-        assert_eq!(assess(Act::Return(Some(&button))), None);
+        assert_eq!(
+            assess(Act::Return(Some(&message))),
+            Some(Risk::SendField {
+                label: "Mensaje".into()
+            })
+        );
     }
 }

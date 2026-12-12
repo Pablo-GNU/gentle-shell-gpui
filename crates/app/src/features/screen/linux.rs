@@ -318,7 +318,7 @@ pub fn window_at(at_x: f64, at_y: f64) -> Result<Window, String> {
 }
 
 /// The accessibility element under `x`, `y` (X11 root pixels) and up to
-/// seven ancestors, nearest first. `None` asks the user (fails closed).
+/// seven ancestors, nearest first. `None` if unreadable.
 pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
     let (x, y) = (x.round(), y.round());
     let range = f64::from(i16::MIN)..=f64::from(i16::MAX);
@@ -333,7 +333,7 @@ pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
     })
 }
 
-/// The accessibility element focused in `w`'s process. `None` asks the user.
+/// The accessibility element focused in `w`'s process. `None` if unreadable.
 pub fn focused_in(w: &Window) -> Option<Focus> {
     read_atspi(async { AtspiApp::for_pid(w.pid).await?.focused().await })
 }
@@ -488,16 +488,24 @@ impl AtspiApp {
         seen.clear();
         for _ in 0..8 {
             if !seen.insert(node.clone()) {
-                return None;
+                break;
             }
-            chain.push(self.element(&node).await?);
+            let Some(element) = self.element(&node).await else {
+                break;
+            };
+            chain.push(element);
             if node == self.root || chain.len() == 8 {
                 break;
             }
-            let accessible: AccessibleProxy<'_> = self.proxy(&node).await?;
-            node = accessible.parent().await.ok()?;
+            let Some(accessible): Option<AccessibleProxy<'_>> = self.proxy(&node).await else {
+                break;
+            };
+            let Ok(parent) = accessible.parent().await else {
+                break;
+            };
+            node = parent;
         }
-        Some(chain)
+        (!chain.is_empty()).then_some(chain)
     }
 
     async fn focused(&self) -> Option<Focus> {
@@ -518,8 +526,6 @@ impl AtspiApp {
                     element: self.element(&node).await?,
                     is_default_button: state.contains(State::IsDefault),
                     default_button: None,
-                    // Finding the window's default button isn't worth a second walk.
-                    default_unknown: true,
                 });
             }
             pending.extend(self.children(&node).await?.into_iter().rev());

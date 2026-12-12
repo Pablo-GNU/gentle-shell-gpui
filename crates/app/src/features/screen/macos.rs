@@ -65,7 +65,7 @@ pub fn windows() -> Result<Vec<Window>, String> {
 
 /// The accessibility element under `x`, `y` (a point of the screen, in
 /// input units) and its ancestors, nearest first, when it belongs to `w`'s
-/// process. `None` when it can't be read, which asks the user (fails closed).
+/// process. `None` when it can't be read.
 pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
     let (x, y) = (x as f32, y as f32);
     if !x.is_finite() || !y.is_finite() {
@@ -83,41 +83,41 @@ pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
     let mut chain = Vec::new();
     const MAX_PARENTS: usize = 8;
     for depth in 0..=MAX_PARENTS {
-        ax_check(&element, pid)?;
-        chain.push(ax_element(&element)?);
+        let Some(read) = ax_check(&element, pid).and_then(|_| ax_element(&element)) else {
+            break;
+        };
+        chain.push(read);
         if depth == MAX_PARENTS {
             break;
         }
-        let Some(parent) = ax_attribute(&element, "AXParent")? else {
+        let Some(Some(parent)) = ax_attribute(&element, "AXParent") else {
             break;
         };
         element = parent;
     }
-    Some(chain)
+    (!chain.is_empty()).then_some(chain)
 }
 
 /// `w`'s app's focused element and its window's default button, when the
-/// focus is in `w`'s process. `None` when it can't be read (asks the user).
+/// focus is in `w`'s process. `None` when it can't be read.
 pub fn focused_in(w: &Window) -> Option<Focus> {
     let (app, pid) = ax_app(w)?;
     let focused = ax_attribute(&app, "AXFocusedUIElement")??;
     ax_check(&focused, pid)?;
-    let window = ax_attribute(&focused, "AXWindow")??;
-    ax_check(&window, pid)?;
-    let (is_default_button, default_button) =
-        if let Some(button) = ax_attribute(&window, "AXDefaultButton")? {
+    let element = ax_element(&focused)?;
+    // The focused control can identify a send even without window metadata.
+    let default = ax_attribute(&focused, "AXWindow")
+        .flatten()
+        .and_then(|window| {
+            ax_check(&window, pid)?;
+            let button = ax_attribute(&window, "AXDefaultButton")??;
             ax_check(&button, pid)?;
-            // CFType equality uses CFEqual, not pointer identity.
-            (focused == button, Some(ax_element(&button)?))
-        } else {
-            (false, None)
-        };
+            Some(button)
+        });
     Some(Focus {
-        element: ax_element(&focused)?,
-        is_default_button,
-        default_button,
-        // Read from the window's AXDefaultButton.
-        default_unknown: false,
+        element,
+        is_default_button: default.as_ref() == Some(&focused),
+        default_button: default.as_ref().and_then(ax_element),
     })
 }
 
