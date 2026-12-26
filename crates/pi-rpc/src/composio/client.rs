@@ -116,33 +116,40 @@ impl Client {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
-        let text = response
-            .body_mut()
-            .with_config()
-            .limit(LIMIT)
-            .read_to_string()
-            .map_err(|_| "invalid MCP response")?;
         let value: Value = if events {
-            let mut matching = None;
-            for event in text.replace("\r\n", "\n").split("\n\n") {
-                let data = event
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if data.is_empty() {
-                    continue;
-                }
-                let parsed: Value =
-                    serde_json::from_str(&data).map_err(|_| "invalid MCP response")?;
-                if parsed.get("id").and_then(Value::as_u64) == Some(id)
-                    && matching.replace(parsed).is_some()
+            use std::io::{BufRead, BufReader, Read};
+
+            // A complete event, not the end of the HTTP body, ends this RPC.
+            let mut reader = BufReader::new(response.body_mut().as_reader().take(LIMIT));
+            let mut line = String::new();
+            let mut data = String::new();
+            loop {
+                line.clear();
+                if reader
+                    .read_line(&mut line)
+                    .map_err(|_| "invalid MCP response")?
+                    == 0
                 {
                     return Err("invalid MCP response");
                 }
+                if let Some(part) = line.strip_prefix("data:") {
+                    data.push_str(part);
+                } else if (line == "\n" || line == "\r\n") && !data.is_empty() {
+                    let parsed: Value =
+                        serde_json::from_str(&data).map_err(|_| "invalid MCP response")?;
+                    if parsed["id"].as_u64() == Some(id) {
+                        break parsed;
+                    }
+                    data.clear();
+                }
             }
-            matching.ok_or("invalid MCP response")?
         } else {
+            let text = response
+                .body_mut()
+                .with_config()
+                .limit(LIMIT)
+                .read_to_string()
+                .map_err(|_| "invalid MCP response")?;
             serde_json::from_str(&text).map_err(|_| "invalid MCP response")?
         };
         if value["jsonrpc"] != "2.0"
@@ -291,6 +298,51 @@ impl Client {
 mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn matching_sse_result_finishes_while_stream_stays_open() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            sync::mpsc,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = Client::new();
+        client.endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        client.names.insert("composio_write".into(), "write".into());
+        let (done, wait) = mpsc::channel();
+        let provider = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut size = 0;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(len) = line.strip_prefix("content-length: ") {
+                    size = len.parse().unwrap();
+                }
+            }
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["method"], "tools/call");
+            let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[],"structuredContent":{"written":true}}});
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ping\r\n\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{{}}}}\r\n\r\nevent: message\r\ndata: {reply}\r\n\r\n").unwrap();
+            socket.flush().unwrap();
+            let acknowledged = wait.recv_timeout(Duration::from_secs(3)).is_ok();
+            drop(socket);
+            acknowledged
+        });
+        let result = client.call("fixture", "composio_write", json!({}), || true);
+        let _ = done.send(());
+        assert!(provider.join().unwrap(), "client waited for EOF");
+        assert_eq!(
+            result.unwrap()["toolResult"]["structuredContent"]["written"],
+            true
+        );
+    }
 
     #[test]
     fn expired_session_restarts_discovery_but_never_replays_a_call() {
