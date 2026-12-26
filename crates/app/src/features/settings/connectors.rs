@@ -28,15 +28,11 @@ enum Status {
     StoreFailed,
 }
 
-// Multiple Settings windows can share a login. Keep refresh and its write
-// together so a late response cannot undo a local disconnect or a new login.
 fn with_store<T>(
     op: impl FnOnce(&CredentialStore) -> Result<T, StorageError>,
 ) -> Result<T, StorageError> {
-    static ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ACCESS.lock().map_err(|_| StorageError::Unavailable)?;
     let root = data_dir::app().ok_or(StorageError::InvalidRoot)?;
-    op(&CredentialStore::new(&root)?)
+    pi_rpc::connector_credentials::with_store(&root, op)
 }
 
 impl SettingsView {
@@ -58,10 +54,10 @@ impl SettingsView {
         self.set_connection(Status::Checking, cx);
         self.connectors.task = Some(cx.spawn(async move |this, cx| {
             let status = smol::unblock(|| {
-                match with_store(|store| {
-                    let now = oauth::now().ok_or(StorageError::RefreshFailed)?;
-                    store.read_current(now, oauth::refresh)
-                }) {
+                match data_dir::app()
+                    .ok_or(StorageError::InvalidRoot)
+                    .and_then(|root| pi_rpc::connector_credentials::current(&root))
+                {
                     Ok(Some(_)) => Status::Connected,
                     Ok(None) => Status::SignedOut,
                     Err(StorageError::RefreshFailed) => Status::RefreshFailed,
@@ -101,6 +97,17 @@ impl SettingsView {
             Status::SignedOut | Status::LoginFailed => {
                 self.set_connection(Status::Authorizing, cx);
                 self.connectors.task = Some(cx.spawn(async move |this, cx| {
+                    let snapshot = smol::unblock(|| {
+                        let root = data_dir::app().ok_or(StorageError::InvalidRoot)?;
+                        let revision = pi_rpc::connector_credentials::revision(&root)?;
+                        Ok::<_, StorageError>((root, revision))
+                    })
+                    .await;
+                    let Ok((root, revision)) = snapshot else {
+                        let _ = this
+                            .update(cx, |view, cx| view.set_connection(Status::StoreFailed, cx));
+                        return;
+                    };
                     let credentials = async {
                         let listener =
                             smol::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -123,8 +130,14 @@ impl SettingsView {
                     {
                         return;
                     }
-                    let saved =
-                        smol::unblock(move || with_store(|store| store.write(&credentials))).await;
+                    let saved = smol::unblock(move || {
+                        pi_rpc::connector_credentials::write_if_unchanged(
+                            &root,
+                            revision,
+                            &credentials,
+                        )
+                    })
+                    .await;
                     let _ = this.update(cx, |view, cx| {
                         view.set_connection(
                             if saved.is_ok() {

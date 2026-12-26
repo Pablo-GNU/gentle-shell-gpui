@@ -15,6 +15,7 @@ async-channel.workspace = true
 # comparison of pairing codes. All were already in `Cargo.lock`.
 base64 = "0.22"
 dunce = "1"
+gentle-core = { path = "../core" }
 # The project listing a remote tab's Files reads (`remote/relay/listing.rs`),
 # with the app's `.gitignore` rules. Already in `Cargo.lock` through the app.
 ignore = "0.4"
@@ -25,6 +26,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 serde.workspace = true
 serde_json.workspace = true
 subtle = "2.6"
+ureq = { version = "3", features = ["platform-verifier"] }
 which = "8"
 
 [target.'cfg(unix)'.dependencies]

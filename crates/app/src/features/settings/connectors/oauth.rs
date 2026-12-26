@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_core::connectors::{Callback, parse_callback, validate_composio_metadata};
-use pi_rpc::connector_credentials::Credentials;
+use pi_rpc::connector_credentials::{Credentials, parse_token};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::json;
@@ -118,38 +118,6 @@ pub(super) fn begin(redirect: String) -> Option<(Login, String)> {
 
 #[cfg(test)]
 #[test]
-fn validate_token_rotation_and_initial_grant() {
-    let reply = json!({"access_token":"new","token_type":"Bearer","expires_in":300});
-    let parse = |v: &serde_json::Value, previous| {
-        parse_token(&v.to_string(), "client".into(), previous, 100)
-    };
-    assert!(parse(&reply, None).is_none());
-    let saved = parse(&reply, Some("original")).unwrap();
-    assert_eq!(saved.refresh_token, "original");
-    assert_eq!(saved.access_token, "new");
-    assert_eq!(saved.expires_at, 400);
-    assert_eq!(saved.client_id, "client");
-    let mut rotated = reply.clone();
-    rotated["refresh_token"] = json!("next");
-    for previous in [None, Some("original")] {
-        assert_eq!(parse(&rotated, previous).unwrap().refresh_token, "next");
-    }
-    for (field, invalid) in [
-        ("access_token", json!(" ")),
-        ("refresh_token", json!("")),
-        ("refresh_token", json!(null)),
-        ("token_type", json!("Basic")),
-        ("expires_in", json!(0)),
-        ("expires_in", json!(u64::MAX)),
-    ] {
-        let mut bad = rotated.clone();
-        bad[field] = invalid;
-        assert!(parse(&bad, Some("original")).is_none());
-    }
-}
-
-#[cfg(test)]
-#[test]
 fn idle_browser_connection_does_not_block_callback() {
     smol::block_on(async {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -238,65 +206,4 @@ impl Login {
 
 pub(super) fn now() -> Option<u64> {
     Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
-}
-
-pub(super) fn refresh(saved: &Credentials) -> Option<Credentials> {
-    use gentle_core::connectors::{RESOURCE, TOKEN};
-
-    let response = body(
-        agent()
-            .post(TOKEN)
-            .send_form([
-                ("grant_type", "refresh_token"),
-                ("client_id", saved.client_id.as_str()),
-                ("refresh_token", saved.refresh_token.as_str()),
-                ("resource", RESOURCE),
-            ])
-            .ok()?,
-    )?;
-    parse_token(
-        &response,
-        saved.client_id.clone(),
-        Some(&saved.refresh_token),
-        now()?,
-    )
-}
-
-fn parse_token(
-    response: &str,
-    client_id: String,
-    previous: Option<&str>,
-    now: u64,
-) -> Option<Credentials> {
-    #[derive(Deserialize)]
-    struct Token {
-        access_token: String,
-        // A refresh response may omit this field, but must not supply null.
-        #[serde(default, deserialize_with = "present_token")]
-        refresh_token: Option<String>,
-        expires_in: u64,
-        token_type: String,
-    }
-
-    fn present_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-        String::deserialize(d).map(Some)
-    }
-
-    let token: Token = serde_json::from_str(response).ok()?;
-    let refresh_token = token
-        .refresh_token
-        .or_else(|| previous.map(str::to_owned))?;
-    if !token.token_type.eq_ignore_ascii_case("bearer")
-        || token.access_token.trim().is_empty()
-        || refresh_token.trim().is_empty()
-        || token.expires_in == 0
-    {
-        return None;
-    }
-    Some(Credentials {
-        client_id,
-        access_token: token.access_token,
-        refresh_token,
-        expires_at: now.checked_add(token.expires_in)?,
-    })
 }

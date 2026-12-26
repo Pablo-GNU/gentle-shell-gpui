@@ -4,6 +4,12 @@
 //! It must use one stable spelling for that root; this module never resolves or
 //! creates application directories, and never falls back to files.
 
+#[cfg(test)]
+mod refresh_tests;
+mod token;
+
+pub use token::parse_token;
+
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
@@ -14,7 +20,7 @@ const MAX_SECRET_BYTES: usize = 5 * 512;
 
 /// The complete connector login, stored together in one keyring item.
 /// Deliberately does not implement Debug or Display.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Credentials {
     pub client_id: String,
@@ -32,6 +38,153 @@ pub enum StorageError {
     Corrupt,
     Unavailable,
     RefreshFailed,
+}
+
+fn lock(root: &Path, name: &str) -> Result<std::fs::File, StorageError> {
+    namespace(root)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(name))
+        .map_err(|_| StorageError::Unavailable)?;
+    file.lock().map_err(|_| StorageError::Unavailable)?;
+    Ok(file)
+}
+
+fn revision_of(file: &mut std::fs::File) -> Result<u64, StorageError> {
+    use std::io::{Read, Seek};
+    file.rewind().map_err(|_| StorageError::Unavailable)?;
+    let mut value = String::new();
+    file.read_to_string(&mut value)
+        .map_err(|_| StorageError::Unavailable)?;
+    if value.is_empty() {
+        Ok(0)
+    } else {
+        value.parse().map_err(|_| StorageError::Unavailable)
+    }
+}
+
+fn advance(file: &mut std::fs::File) -> Result<(), StorageError> {
+    use std::io::{Seek, Write};
+    let next = revision_of(file)?
+        .checked_add(1)
+        .ok_or(StorageError::Unavailable)?;
+    file.rewind().map_err(|_| StorageError::Unavailable)?;
+    write!(file, "{next}").map_err(|_| StorageError::Unavailable)?;
+    file.set_len(next.to_string().len() as u64)
+        .map_err(|_| StorageError::Unavailable)
+}
+
+/// Snapshot the mutation generation before starting an interactive sign-in.
+pub fn revision(root: &Path) -> Result<u64, StorageError> {
+    revision_of(&mut lock(root, ".connectors-store.lock")?)
+}
+
+/// Save a sign-in only if no other process changed the login while it ran.
+pub fn write_if_unchanged(
+    root: &Path,
+    expected: u64,
+    credentials: &Credentials,
+) -> Result<(), StorageError> {
+    let mut guard = lock(root, ".connectors-store.lock")?;
+    if revision_of(&mut guard)? != expected {
+        return Err(StorageError::Unavailable);
+    }
+    CredentialStore::new(root)?.write(credentials)?;
+    advance(&mut guard)
+}
+
+/// Serialize a short credential-store mutation across host processes.
+pub fn with_store<T>(
+    root: &Path,
+    op: impl FnOnce(&CredentialStore) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let mut guard = lock(root, ".connectors-store.lock")?;
+    let result = op(&CredentialStore::new(root)?)?;
+    advance(&mut guard)?;
+    Ok(result)
+}
+
+fn now() -> Option<u64> {
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
+}
+
+fn refresh_at(endpoint: &str, saved: &Credentials) -> Option<Credentials> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .build()
+        .into();
+    let mut response = agent
+        .post(endpoint)
+        .send_form([
+            ("grant_type", "refresh_token"),
+            ("client_id", saved.client_id.as_str()),
+            ("refresh_token", saved.refresh_token.as_str()),
+            ("resource", gentle_core::connectors::RESOURCE),
+        ])
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_to_string()
+        .ok()?;
+    parse_token(
+        &body,
+        saved.client_id.clone(),
+        Some(&saved.refresh_token),
+        now()?,
+    )
+}
+
+fn refresh_checked(
+    root: &Path,
+    store: &CredentialStore,
+    at: u64,
+    refresh: impl FnOnce(&Credentials) -> Option<Credentials>,
+) -> Result<Option<Credentials>, StorageError> {
+    let (saved, revision) = {
+        let mut guard = lock(root, ".connectors-store.lock")?;
+        let Some(saved) = store.read()? else {
+            return Ok(None);
+        };
+        if saved.expires_at > at {
+            return Ok(Some(saved));
+        }
+        (saved, revision_of(&mut guard)?)
+    };
+    let result = refresh(&saved);
+    let mut guard = lock(root, ".connectors-store.lock")?;
+    if revision_of(&mut guard)? != revision || store.read()?.as_ref() != Some(&saved) {
+        return Ok(None);
+    }
+    let renewed = result.ok_or(StorageError::RefreshFailed)?;
+    store.write(&renewed)?;
+    advance(&mut guard)?;
+    Ok(Some(renewed))
+}
+
+/// Read the host credential afresh and renew an expired token on use.
+pub fn current(root: &Path) -> Result<Option<Credentials>, StorageError> {
+    let _refresh = lock(root, ".connectors-refresh.lock")?;
+    let store = CredentialStore::new(root)?;
+    refresh_checked(
+        root,
+        &store,
+        now().ok_or(StorageError::RefreshFailed)?,
+        |saved| refresh_at(gentle_core::connectors::TOKEN, saved),
+    )
 }
 
 /// A single installation-scoped native keyring entry.
@@ -94,30 +247,21 @@ impl CredentialStore {
     /// Read a record, distinguishing an absent item from an inaccessible store.
     pub fn read(&self) -> Result<Option<Credentials>, StorageError> {
         match self.entry.get_secret() {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|_| StorageError::Corrupt),
+            Ok(bytes) => {
+                let credentials: Credentials =
+                    serde_json::from_slice(&bytes).map_err(|_| StorageError::Corrupt)?;
+                if credentials.client_id.trim().is_empty()
+                    || credentials.access_token.trim().is_empty()
+                    || credentials.refresh_token.trim().is_empty()
+                    || credentials.expires_at == 0
+                {
+                    return Err(StorageError::Corrupt);
+                }
+                Ok(Some(credentials))
+            }
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(_) => Err(StorageError::Unavailable),
         }
-    }
-
-    /// The caller serializes the whole check with sign-in and disconnect.
-    /// Never release rotated credentials until they are safely stored.
-    pub fn read_current(
-        &self,
-        now: u64,
-        refresh: impl FnOnce(&Credentials) -> Option<Credentials>,
-    ) -> Result<Option<Credentials>, StorageError> {
-        let Some(saved) = self.read()? else {
-            return Ok(None);
-        };
-        if saved.expires_at > now {
-            return Ok(Some(saved));
-        }
-        let renewed = refresh(&saved).ok_or(StorageError::RefreshFailed)?;
-        self.write(&renewed)?;
-        Ok(Some(renewed))
     }
 
     /// Replace the record only after serialization and size validation succeed.
@@ -168,40 +312,57 @@ mod tests {
     #[test]
     fn refresh_only_expired_credentials_and_persist_rotation() {
         let mock = keyring_core::mock::Store::new().unwrap();
-        let entry = store(&mock, &root("connector-refresh"));
-        assert!(entry.read_current(123, |_| panic!()).unwrap().is_none());
+        let dir = root(&format!("connector-refresh-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let entry = store(&mock, &dir);
+        assert!(
+            refresh_checked(&dir, &entry, 123, |_| panic!())
+                .unwrap()
+                .is_none()
+        );
         entry.write(&record("old")).unwrap();
-        let current = entry.read_current(122, |_| panic!()).unwrap().unwrap();
-        assert_eq!(current.access_token, "old");
-        let renewed = entry
-            .read_current(123, |old| {
-                assert_eq!(old.refresh_token, "refresh");
-                Some(Credentials {
-                    expires_at: 423,
-                    refresh_token: "rotated".into(),
-                    ..record("new")
-                })
-            })
+        let current = refresh_checked(&dir, &entry, 122, |_| panic!())
             .unwrap()
             .unwrap();
+        assert_eq!(current.access_token, "old");
+        let renewed = refresh_checked(&dir, &entry, 123, |old| {
+            assert_eq!(old.refresh_token, "refresh");
+            Some(Credentials {
+                expires_at: 423,
+                refresh_token: "rotated".into(),
+                ..record("new")
+            })
+        })
+        .unwrap()
+        .unwrap();
         assert_eq!(renewed.access_token, "new");
-        let saved = entry.read_current(124, |_| panic!()).unwrap().unwrap();
+        let saved = refresh_checked(&dir, &entry, 124, |_| panic!())
+            .unwrap()
+            .unwrap();
         assert_eq!(saved.refresh_token, "rotated");
         assert_eq!(saved.expires_at, 423);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn rejected_refresh_preserves_storage_without_returning_expired_access() {
         let mock = keyring_core::mock::Store::new().unwrap();
-        let entry = store(&mock, &root("connector-denied"));
+        let dir = root(&format!("connector-denied-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let entry = store(&mock, &dir);
         entry.write(&record("old")).unwrap();
         assert!(matches!(
-            entry.read_current(124, |_| None),
+            refresh_checked(&dir, &entry, 124, |_| None),
             Err(StorageError::RefreshFailed)
         ));
         assert_eq!(entry.read().unwrap().unwrap().access_token, "old");
         entry.delete().unwrap();
-        assert!(entry.read_current(125, |_| panic!()).unwrap().is_none());
+        assert!(
+            refresh_checked(&dir, &entry, 125, |_| panic!())
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

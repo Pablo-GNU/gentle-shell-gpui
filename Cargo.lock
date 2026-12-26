@@ -6552,6 +6552,7 @@ dependencies = [
  "async-channel",
  "base64 0.22.1",
  "dunce",
+ "gentle-core",
  "ignore",
  "keyring",
  "keyring-core",
@@ -6562,6 +6563,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
+ "ureq",
  "which",
  "windows 0.62.2",
 ]
