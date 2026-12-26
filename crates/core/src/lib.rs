@@ -18,6 +18,7 @@ pub mod command_key;
 pub mod command_line;
 pub mod commands;
 pub mod composer_rows;
+pub mod connectors;
 pub mod contrast;
 pub mod crash_report;
 pub mod credits;
