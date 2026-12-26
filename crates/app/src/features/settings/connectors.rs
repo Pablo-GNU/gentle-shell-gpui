@@ -139,14 +139,11 @@ impl SettingsView {
                     })
                     .await;
                     let _ = this.update(cx, |view, cx| {
-                        view.set_connection(
-                            if saved.is_ok() {
-                                Status::Connected
-                            } else {
-                                Status::StoreFailed
-                            },
-                            cx,
-                        )
+                        if saved.is_ok() {
+                            view.set_connection(Status::Connected, cx);
+                        } else {
+                            view.set_connection(Status::StoreFailed, cx);
+                        }
                     });
                 }));
             }

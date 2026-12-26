@@ -126,6 +126,7 @@ fn refresh_posts_form_and_saves_rotation() {
     store.write(&expired()).unwrap();
     let root = std::env::temp_dir().join(format!("connector-refresh-form-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
+    let login = revision(&root).unwrap();
     let renewed = refresh_checked(&root, &store, 2, |saved| refresh_at(&url, saved))
         .unwrap()
         .unwrap();
@@ -133,7 +134,12 @@ fn refresh_posts_form_and_saves_rotation() {
     assert_eq!(renewed.refresh_token, "rotated");
     assert_eq!(store.read().unwrap().unwrap().refresh_token, "rotated");
     server.join().unwrap();
+    let after = revision(&root).unwrap();
     std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        login, after,
+        "token rotation must preserve the login identity"
+    );
 }
 
 #[test]

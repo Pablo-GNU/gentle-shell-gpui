@@ -2,6 +2,10 @@
 
 How Gentle Shell GPUI connects to Gentle Shell (the `gentle-shell --mode rpc` backend of each agent tab) and to external services: which process it launches, which protocol it speaks, which files it reads or writes, and who owns them. At the end, how to add a new integration without breaking the boundaries in [`architecture.md`](architecture.md).
 
+## Local Composio MCP
+
+With a saved Composio login, eligible launches register the MCP tools and schemas Composio advertises and forward their calls and results without per-app policy. These tools can include write or delete operations, subject to the access granted in Composio. The execution host holds and renews credentials and talks to Composio; requests use the authorized child RPC pipe. WSL uses its existing agent pipe to the Windows host. Command backends are excluded. Agents and bots use the executing host's connectors, including on wake or restart. SSH clients never supply connectors to that server; anyone who can direct a shared session can use the tools available to it. Tool results can enter the conversation and be sent to its model. No global Pi configuration is changed. The OS account and local application data directory are trusted; this is not a sandbox against programs running as the same OS user.
+
 ## Map
 
 | Integration | Where it lives | Transport |

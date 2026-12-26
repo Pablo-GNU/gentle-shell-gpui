@@ -23,6 +23,23 @@ fn finish(mut command: Command) -> Option<Output> {
     receiver.recv_timeout(DEADLINE).ok().map(Result::unwrap)
 }
 
+#[test]
+fn connector_mcp_is_not_a_standalone_command() {
+    let state = State::new("connector-root");
+    let mut command = state.command("connector-mcp");
+    command
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", &state.0)
+        .stdin(Stdio::null());
+    let output = finish(command).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"gentle-shell-server: unknown command \"connector-mcp\"; see gentle-shell-server help\n"
+    );
+    assert!(!state.0.exists());
+}
+
 struct State(PathBuf);
 
 impl State {

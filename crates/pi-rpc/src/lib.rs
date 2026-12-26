@@ -5,6 +5,7 @@
 //! `extension_ui_request` records come out. Records are split on LF only, never
 //! on Unicode line separators, which are valid inside JSON strings.
 
+mod composio;
 pub mod connector_credentials;
 pub mod desktop_rpc;
 pub mod file_cache;
@@ -161,6 +162,25 @@ impl PiProcess {
     /// Spawn the backend and start the reader threads. `incoming` receives
     /// every event, UI request, stderr line and finally `Exited`.
     pub fn spawn(spec: &LaunchSpec) -> Result<(Arc<Self>, async_channel::Receiver<Incoming>)> {
+        Self::spawn_inner(spec, None)
+    }
+
+    /// The caller owns the launch and supplies its actual execution backend.
+    pub fn spawn_local(
+        mut spec: LaunchSpec,
+        root: Option<std::path::PathBuf>,
+        backend: gentle_core::backend::Backend,
+        origin: gentle_core::connectors::availability::Origin<'static>,
+    ) -> Result<(Arc<Self>, async_channel::Receiver<Incoming>)> {
+        let access =
+            root.and_then(|root| composio::Access::attach(&mut spec, root, backend, origin));
+        Self::spawn_inner(&spec, access)
+    }
+
+    fn spawn_inner(
+        spec: &LaunchSpec,
+        access: Option<composio::Access>,
+    ) -> Result<(Arc<Self>, async_channel::Receiver<Incoming>)> {
         let mut command = crate::command(&spec.program);
         command
             .args(&spec.args)
@@ -202,15 +222,26 @@ impl PiProcess {
                 .name("pi-rpc-stderr".into())
                 .spawn(move || read_stderr(stderr, &tx))?;
         }
+        let process = Arc::new(Self {
+            stdin: Mutex::new(Some(stdin)),
+            child,
+            pending,
+            next_id: AtomicU64::new(1),
+            stopping: AtomicBool::new(false),
+            pid,
+            traffic,
+            taps,
+        });
         {
-            let pending = pending.clone();
-            let traffic = traffic.clone();
-            let child = child.clone();
-            let taps = taps.clone();
+            let pending = process.pending.clone();
+            let traffic = process.traffic.clone();
+            let child = process.child.clone();
+            let taps = process.taps.clone();
+            let bridge = composio::bridge::Bridge::new(Arc::downgrade(&process), access);
             std::thread::Builder::new()
                 .name("pi-rpc-stdout".into())
                 .spawn(move || {
-                    read_records(stdout, &pending, &traffic, &taps, &tx);
+                    read_records(stdout, &pending, &traffic, &taps, &tx, bridge);
                     {
                         let mut taps = taps.lock().unwrap();
                         taps.ended = true;
@@ -225,16 +256,6 @@ impl PiProcess {
                 })?;
         }
 
-        let process = Arc::new(Self {
-            stdin: Mutex::new(Some(stdin)),
-            child,
-            pending,
-            next_id: AtomicU64::new(1),
-            stopping: AtomicBool::new(false),
-            pid,
-            traffic,
-            taps,
-        });
         Ok((process, rx))
     }
 
@@ -510,6 +531,7 @@ fn read_records(
     traffic: &Traffic,
     taps: &Mutex<Taps>,
     tx: &async_channel::Sender<Incoming>,
+    mut bridge: composio::bridge::Bridge,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::with_capacity(4096);
@@ -552,6 +574,7 @@ fn read_records(
                 }
                 continue;
             }
+            Ok(Record::Ui(request)) if bridge.consume(&request) => continue,
             Ok(Record::Ui(request)) => {
                 let mut taps = taps.lock().unwrap();
                 let dialog = request.method.is_dialog();
@@ -579,6 +602,7 @@ fn read_records(
                 // without the run's abort signal still waits: a deliberate
                 // approximation (see `PiProcess::tap`).
                 if event["type"] == "agent_settled" && event["aborted"] == true {
+                    bridge.abort();
                     let open: Vec<String> = taps.open.iter().map(|(id, _, _)| id.clone()).collect();
                     for id in open {
                         taps.unanswered(&id);
@@ -697,6 +721,7 @@ mod tests {
   case "$line" in *extension_ui_response*) continue ;; esac
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
+    *'"type":"probe_connector"'*) printf '{"type":"extension_ui_request","id":"probe","method":"input","title":"gentle.connectors.v1","placeholder":"{\\"operation\\":\\"list\\"}"}\n{"type":"tick"}\n' ;;
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"q1","method":"confirm","title":"Go?"}\n{"type":"tick"}\n' ;;
     *'"type":"ask_timed"'*) printf '{"type":"extension_ui_request","id":"q2","method":"confirm","title":"Go?","timeout":50}\n' ;;
     *'"type":"fail"'*) printf '{"type":"response","id":"nobody","command":"fail","success":false,"error":"no"}\n' ;;
@@ -713,6 +738,20 @@ done"#;
             bundled: None,
         };
         PiProcess::spawn(&spec).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connector_requests_from_unapproved_children_never_reach_dialogs_or_taps() {
+        let (process, rx) = stand_in();
+        let (sender, tap) = async_channel::unbounded();
+        process.tap(sender);
+        process
+            .request_blocking(json!({"type":"probe_connector"}), Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(rx.recv_blocking(), Ok(Incoming::Event(v)) if v["type"]=="tick"));
+        assert_eq!(tap.recv_blocking().unwrap()["type"], "tick");
+        process.shutdown(Duration::from_secs(1));
     }
 
     /// Without a tap, requests, events, dialogs and unowned failures reach

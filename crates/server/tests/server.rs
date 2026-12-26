@@ -264,6 +264,7 @@ impl Scratch {
         command
             .arg(arg)
             .env("GENTLE_SHELL_SERVER_DIR", self.0.join("state"))
+            .env("GENTLE_SHELL_GPUI_DATA_DIR", self.0.join("app"))
             .env("GENTLE_SHELL_BIN", self.0.join("gentle-shell"))
             .env("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS", "1");
         if self.0.join("no-tmp").exists() {

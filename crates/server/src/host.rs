@@ -3865,7 +3865,8 @@ impl Server {
             }
             spec.args.extend(["--session".into(), file.to_owned()]);
         }
-        let (process, incoming) = PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))?;
+        let (process, incoming) =
+            Self::spawn_local_agent(spec).map_err(|err| format!("{err:#}"))?;
         let file_error =
             "the bot session did not report a conversation in this account's sessions folder";
         let state = process
@@ -3918,7 +3919,22 @@ impl Server {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
         }
-        PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))
+        // Both resolvers above start this server's native Gentle agent. The
+        // client's transport and optional launch settings are not its origin.
+        Self::spawn_local_agent(spec).map_err(|err| format!("{err:#}"))
+    }
+
+    fn spawn_local_agent(
+        spec: LaunchSpec,
+    ) -> anyhow::Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>)> {
+        PiProcess::spawn_local(
+            spec,
+            crate::theme::app_data_dir(),
+            gentle_core::backend::Backend::Local,
+            gentle_core::connectors::availability::Origin::Server(
+                gentle_core::remote_machines::THIS_MACHINE,
+            ),
+        )
     }
 
     /// Start a session's agent as `start` says, then list and save it and

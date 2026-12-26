@@ -94,7 +94,7 @@ fn mutate<T>(
     }
 }
 
-/// Snapshot the mutation generation before starting an interactive sign-in.
+/// Sign-in generation: changes on login or disconnect, not token rotation.
 pub fn revision(root: &Path) -> Result<u64, StorageError> {
     revision_of(&mut lock(root, ".connectors-store.lock")?)
 }
@@ -194,7 +194,9 @@ fn refresh_checked(
         return Ok(current.filter(|login| login.expires_at > at));
     }
     let renewed = result.ok_or(StorageError::RefreshFailed)?;
-    mutate(&mut guard, || store.write(&renewed))?;
+    // The store lock and comparison above protect this rotation. Keep the
+    // login generation so the same session can use its advertised tools.
+    store.write(&renewed)?;
     Ok(Some(renewed))
 }
 

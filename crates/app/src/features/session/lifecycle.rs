@@ -684,8 +684,16 @@ impl SessionView {
                         spec.args.push(path.clone());
                     }
                     let spec = direct_agent_spec(&spec);
+                    let backend = runs_on.clone();
                     cx.background_executor()
-                        .spawn(async move { PiProcess::spawn(&spec) })
+                        .spawn(async move {
+                            PiProcess::spawn_local(
+                                spec,
+                                crate::shared::data_dir::app(),
+                                backend,
+                                gentle_core::connectors::availability::Origin::DirectProcess,
+                            )
+                        })
                         .await
                         .map(|(process, rx)| (Link::Local(process), rx))
                 }
