@@ -134,7 +134,11 @@ impl Client {
                 }
                 if let Some(part) = line.strip_prefix("data:") {
                     data.push_str(part);
-                } else if (line == "\n" || line == "\r\n") && !data.is_empty() {
+                } else if line == "\n" || line == "\r\n" {
+                    if data.trim().is_empty() {
+                        data.clear();
+                        continue;
+                    }
                     let parsed: Value =
                         serde_json::from_str(&data).map_err(|_| "invalid MCP response")?;
                     if parsed["id"].as_u64() == Some(id) {
@@ -329,7 +333,7 @@ mod tests {
             let request: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(request["method"], "tools/call");
             let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[],"structuredContent":{"written":true}}});
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ping\r\n\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{{}}}}\r\n\r\nevent: message\r\ndata: {reply}\r\n\r\n").unwrap();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ping\r\n\r\ndata:\n\ndata: {{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{{}}}}\r\n\r\nevent: message\r\ndata: {reply}\r\n\r\n").unwrap();
             socket.flush().unwrap();
             let acknowledged = wait.recv_timeout(Duration::from_secs(3)).is_ok();
             drop(socket);
