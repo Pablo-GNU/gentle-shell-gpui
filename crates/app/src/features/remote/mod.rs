@@ -204,7 +204,7 @@ pub fn here_only(machine: &str, cx: &App) -> String {
 /// A loopback port for a test host, free when chosen. It comes from
 /// 20000-29999, which no system hands out for port 0 (the ephemeral ranges
 /// start at 32768 or 49152), so tests that bind port 0 in parallel can't
-/// take it between this choice and the host's listen. A port counts as free
+/// take it between this choice and the host's listen. On Unix a port counts as free
 /// when nothing answers on it: probing by binding would leave a listening
 /// socket that a child another test is forking can hold on to until it
 /// execs, and the host's listen would then fail.
@@ -215,12 +215,24 @@ pub(crate) fn test_port() -> u16 {
     let start = (std::process::id() % 10_000) as u16;
     (0..10_000)
         .map(|_| 20_000 + (start + NEXT.fetch_add(1, Ordering::SeqCst)) % 10_000)
-        .find(|port| {
-            let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, *port));
-            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(200))
-                .is_err()
-        })
+        .find(|port| test_port_available(*port))
         .expect("a free port in 20000-29999")
+}
+
+#[cfg(test)]
+fn test_port_available(port: u16) -> bool {
+    let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    // Windows can reserve a range without a listener. A refused connection
+    // doesn't imply that the test host can bind that port.
+    #[cfg(windows)]
+    {
+        std::net::TcpListener::bind(address).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(200))
+            .is_err()
+    }
 }
 
 /// Key of the app's `settings.json`.

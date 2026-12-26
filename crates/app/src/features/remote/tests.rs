@@ -48,6 +48,42 @@ impl Drop for Scratch {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn a_bound_port_without_a_listener_is_not_available() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    // std's TcpListener starts listening immediately. Reserve a socket without
+    // listening so a connection fails even though this port cannot be bound.
+    let mut reservation = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"
+            $ErrorActionPreference = 'Stop'
+            $s = [Net.Sockets.Socket]::new('InterNetwork', 'Stream', 'Tcp')
+            $s.ExclusiveAddressUse = $true
+            $s.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+            [Console]::WriteLine($s.LocalEndPoint.Port)
+            [void][Console]::ReadLine()
+            $s.Dispose()
+        "#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut port = String::new();
+    BufReader::new(reservation.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    let available = super::test_port_available(port.trim().parse().unwrap());
+    assert!(reservation.wait().unwrap().success());
+    assert!(!available);
+}
+
 fn free_port() -> u16 {
     super::test_port()
 }
