@@ -1,5 +1,7 @@
 //! Validation of the fixed Composio Connect OAuth discovery documents.
 
+pub mod availability;
+
 use serde::Deserialize;
 use std::fmt;
 
@@ -88,8 +90,56 @@ pub fn validate_composio_metadata(
 
 #[cfg(test)]
 mod tests {
+    use super::availability::{Origin, eligible};
     use super::validate_composio_metadata;
+    use crate::backend::Backend;
+    use crate::remote_machines::THIS_MACHINE;
     use serde_json::{Value, json};
+
+    #[test]
+    fn connector_eligibility_uses_actual_session_origin() {
+        let local = Backend::Local;
+        let wsl = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let command = Backend::Command {
+            prefix: vec!["ssh".into(), "host".into()],
+        };
+        for os in ["windows", "linux", "macos"] {
+            for origin in [Origin::DirectProcess, Origin::Server(THIS_MACHINE)] {
+                assert!(eligible(Some(&local), Some(origin), os));
+                assert_eq!(eligible(Some(&wsl), Some(origin), os), os == "windows");
+                assert!(!eligible(Some(&command), Some(origin), os));
+                assert!(!eligible(None, Some(origin), os));
+            }
+            for backend in [Some(&local), Some(&wsl), Some(&command), None] {
+                for origin in [
+                    None,
+                    Some(Origin::Server("ssh://other")),
+                    Some(Origin::Server("")),
+                ] {
+                    assert!(!eligible(backend, origin, os));
+                }
+            }
+        }
+        assert!(!eligible(
+            Some(&local),
+            Some(Origin::Server(THIS_MACHINE)),
+            "unknown"
+        ));
+        // A folder override supplies the actual backend, not the saved Local choice.
+        let actual = Backend::for_folder(r"\\wsl.localhost\Ubuntu\home\ana").unwrap();
+        assert!(eligible(
+            Some(&actual),
+            Some(Origin::DirectProcess),
+            "windows"
+        ));
+        assert!(!eligible(
+            Some(&actual),
+            Some(Origin::DirectProcess),
+            "linux"
+        ));
+    }
 
     fn resource() -> Value {
         json!({"resource": "https://connect.composio.dev/mcp", "authorization_servers": ["https://connect.composio.dev"], "bearer_methods_supported": ["header"], "extra": true})
