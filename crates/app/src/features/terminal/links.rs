@@ -794,7 +794,7 @@ fn git_path(
 /// of the text follows), and `/E:/` is one drive root.
 static PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?:[\\/]{{2}}{UNC_SEGMENT}\$?[\\/]{UNC_SEGMENT}(?:\$(?:[^{PATH_BODY}]|$))?|\/[A-Za-z]:\/|~[\\/]|[\\/]|\.{{1,2}}[\\/]|[A-Za-z]:[\\/]|[\p{{L}}\p{{N}}\p{{M}}._-]+[\\/])[{PATH_BODY}]*(?::\d+)?(?::\d+)?(?:#{LINE_HASH})?",
+        r"(?:[\\/]{{2}}[A-Za-z]:[\\/]|[\\/]{{2}}{UNC_SEGMENT}\$?[\\/]{UNC_SEGMENT}(?:\$(?:[^{PATH_BODY}]|$))?|\/[A-Za-z]:\/|~[\\/]|[\\/]|\.{{1,2}}[\\/]|[A-Za-z]:[\\/]|[\p{{L}}\p{{N}}\p{{M}}._-]+[\\/])[{PATH_BODY}]*(?::\d+)?(?::\d+)?(?:#{LINE_HASH})?",
     ))
     .unwrap()
 });
@@ -2223,6 +2223,8 @@ mod tests {
     /// answer with an authentication request. Only a click may read it.
     #[test]
     fn a_network_path_is_not_asked_of_the_disk() {
+        let network_drive = r"\\C:/Users/test\a.rs";
+        assert_eq!(shown(network_drive), [network_drive]);
         let home = folder("network", &["a.rs"]);
         let slashes = home.to_string_lossy().replace('\\', "/");
         // A UNC root that names a file the disk has: without the rule the
