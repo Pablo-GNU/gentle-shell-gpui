@@ -18,6 +18,8 @@ dunce = "1"
 # The project listing a remote tab's Files reads (`remote/relay/listing.rs`),
 # with the app's `.gitignore` rules. Already in `Cargo.lock` through the app.
 ignore = "0.4"
+keyring = { version = "4.2", default-features = false, features = ["v1"] }
+keyring-core = "1"
 ring = "0.17"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde.workspace = true

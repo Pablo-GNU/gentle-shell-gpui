@@ -1,0 +1,214 @@
+//! Host-only connector credentials, stored in the operating system's keyring.
+//!
+//! The caller supplies the same absolute GPUI data root to the GUI and broker.
+//! It must use one stable spelling for that root; this module never resolves or
+//! creates application directories, and never falls back to files.
+
+use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path};
+
+const SERVICE: &str = "gentle-shell-gpui.connectors.v1";
+// CRED_MAX_CREDENTIAL_BLOB_SIZE: Windows validates the binary secret's bytes.
+const MAX_SECRET_BYTES: usize = 5 * 512;
+
+/// The complete connector login, stored together in one keyring item.
+/// Deliberately does not implement Debug or Display.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credentials {
+    pub client_id: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    /// Expiry as seconds since the Unix epoch.
+    pub expires_at: u64,
+}
+
+/// Errors contain no credential values or underlying platform error strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageError {
+    InvalidRoot,
+    TooLarge,
+    Corrupt,
+    Unavailable,
+}
+
+/// A single installation-scoped native keyring entry.
+pub struct CredentialStore {
+    entry: keyring::Entry,
+}
+
+fn namespace(root: &Path) -> Result<String, StorageError> {
+    if !root.is_absolute() || root.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(StorageError::InvalidRoot);
+    }
+    let hash = digest(&SHA256, root.as_os_str().as_encoded_bytes());
+    let mut name = String::with_capacity(64);
+    use std::fmt::Write as _;
+    for byte in hash.as_ref() {
+        write!(&mut name, "{byte:02x}").map_err(|_| StorageError::InvalidRoot)?;
+    }
+    Ok(name)
+}
+
+// Credential Manager defaults to enterprise roaming; keep this login on its host.
+fn windows_modifiers() -> std::collections::HashMap<&'static str, &'static str> {
+    std::collections::HashMap::from([("persistence", "Local")])
+}
+
+impl CredentialStore {
+    /// Open the entry for a GPUI data root, without accessing any other home.
+    pub fn new(data_root: &Path) -> Result<Self, StorageError> {
+        let user = namespace(data_root)?;
+        // Do not silently use the v1 crate's generic Unix store on other OSes.
+        if !cfg!(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux"
+        )) {
+            return Err(StorageError::Unavailable);
+        }
+        let entry = if cfg!(windows) {
+            keyring::Entry::store_status()
+                .as_ref()
+                .map_err(|_| StorageError::Unavailable)?;
+            let inner =
+                keyring_core::Entry::new_with_modifiers(SERVICE, &user, &windows_modifiers())
+                    .map_err(|_| StorageError::Unavailable)?;
+            keyring::Entry { inner }
+        } else {
+            keyring::Entry::new(SERVICE, &user).map_err(|_| StorageError::Unavailable)?
+        };
+        Ok(Self { entry })
+    }
+
+    /// Read a record, distinguishing an absent item from an inaccessible store.
+    pub fn read(&self) -> Result<Option<Credentials>, StorageError> {
+        match self.entry.get_secret() {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|_| StorageError::Corrupt),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(StorageError::Unavailable),
+        }
+    }
+
+    /// Replace the record only after serialization and size validation succeed.
+    pub fn write(&self, credentials: &Credentials) -> Result<(), StorageError> {
+        let bytes = serde_json::to_vec(credentials).map_err(|_| StorageError::Corrupt)?;
+        if bytes.len() > MAX_SECRET_BYTES {
+            return Err(StorageError::TooLarge);
+        }
+        self.entry
+            .set_secret(&bytes)
+            .map_err(|_| StorageError::Unavailable)
+    }
+
+    /// Remove the item; deleting an already absent item succeeds.
+    pub fn delete(&self) -> Result<(), StorageError> {
+        match self.entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(StorageError::Unavailable),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keyring_core::api::CredentialStoreApi;
+    use std::path::Path;
+
+    fn root(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(name)
+    }
+
+    fn store(mock: &keyring_core::mock::Store, path: &Path) -> CredentialStore {
+        let user = namespace(path).unwrap();
+        let inner = mock.build(SERVICE, &user, None).unwrap();
+        CredentialStore {
+            entry: keyring::Entry { inner },
+        }
+    }
+
+    fn record(token: &str) -> Credentials {
+        Credentials {
+            client_id: "client".into(),
+            access_token: token.into(),
+            refresh_token: "refresh".into(),
+            expires_at: 123,
+        }
+    }
+
+    #[test]
+    fn windows_credentials_do_not_roam() {
+        assert_eq!(
+            windows_modifiers().get("persistence").copied(),
+            Some("Local")
+        );
+    }
+
+    #[test]
+    fn round_trip_delete_and_isolation() {
+        let mock = keyring_core::mock::Store::new().unwrap();
+        let a = store(&mock, &root("connector-a"));
+        let again = store(&mock, &root("connector-a"));
+        let b = store(&mock, &root("connector-b"));
+        assert!(a.read().unwrap().is_none());
+        a.write(&record("access")).unwrap();
+        let saved = again.read().unwrap().unwrap();
+        assert_eq!(saved.client_id, "client");
+        assert_eq!(saved.access_token, "access");
+        assert_eq!(saved.refresh_token, "refresh");
+        assert_eq!(saved.expires_at, 123);
+        assert!(b.read().unwrap().is_none());
+        a.delete().unwrap();
+        assert!(again.read().unwrap().is_none());
+        a.delete().unwrap();
+    }
+
+    #[test]
+    fn rejected_oversized_update_keeps_previous_record() {
+        let mock = keyring_core::mock::Store::new().unwrap();
+        let a = store(&mock, &root("connector-limit"));
+        let overhead = serde_json::to_vec(&record("")).unwrap().len();
+        let fits = "x".repeat(MAX_SECRET_BYTES - overhead);
+        a.write(&record(&fits)).unwrap();
+        assert_eq!(a.read().unwrap().unwrap().access_token, fits);
+        let over = format!("{}é", "x".repeat(MAX_SECRET_BYTES - overhead - 1));
+        assert_eq!(a.write(&record(&over)), Err(StorageError::TooLarge));
+        assert_eq!(a.read().unwrap().unwrap().access_token, fits);
+    }
+
+    #[test]
+    fn inaccessible_is_not_missing_and_failed_write_does_not_change_secret() {
+        let mock = keyring_core::mock::Store::new().unwrap();
+        let a = store(&mock, &root("connector-locked"));
+        a.write(&record("kept")).unwrap();
+        let cred = a
+            .entry
+            .inner
+            .as_any()
+            .downcast_ref::<keyring_core::mock::Cred>()
+            .unwrap();
+        let locked =
+            || keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("locked")));
+        cred.set_error(locked());
+        assert!(matches!(a.read(), Err(StorageError::Unavailable)));
+        cred.set_error(locked());
+        assert_eq!(a.write(&record("changed")), Err(StorageError::Unavailable));
+        assert_eq!(a.read().unwrap().unwrap().access_token, "kept");
+        cred.set_error(locked());
+        assert_eq!(a.delete(), Err(StorageError::Unavailable));
+        assert_eq!(a.read().unwrap().unwrap().access_token, "kept");
+    }
+
+    #[test]
+    fn rejects_invalid_root_and_corrupt_record() {
+        assert!(namespace(Path::new("relative")).is_err());
+        let mock = keyring_core::mock::Store::new().unwrap();
+        let a = store(&mock, &root("connector-corrupt"));
+        a.entry.set_secret(b"not json").unwrap();
+        assert!(matches!(a.read(), Err(StorageError::Corrupt)));
+    }
+}
