@@ -51,6 +51,14 @@ fn namespace(root: &Path) -> Result<String, StorageError> {
     Ok(name)
 }
 
+fn validate_secret_size(size: usize, windows: bool) -> Result<(), StorageError> {
+    if windows && size > MAX_SECRET_BYTES {
+        Err(StorageError::TooLarge)
+    } else {
+        Ok(())
+    }
+}
+
 // Credential Manager defaults to enterprise roaming; keep this login on its host.
 fn windows_modifiers() -> std::collections::HashMap<&'static str, &'static str> {
     std::collections::HashMap::from([("persistence", "Local")])
@@ -96,9 +104,7 @@ impl CredentialStore {
     /// Replace the record only after serialization and size validation succeed.
     pub fn write(&self, credentials: &Credentials) -> Result<(), StorageError> {
         let bytes = serde_json::to_vec(credentials).map_err(|_| StorageError::Corrupt)?;
-        if bytes.len() > MAX_SECRET_BYTES {
-            return Err(StorageError::TooLarge);
-        }
+        validate_secret_size(bytes.len(), cfg!(windows))?;
         self.entry
             .set_secret(&bytes)
             .map_err(|_| StorageError::Unavailable)
@@ -168,7 +174,17 @@ mod tests {
     }
 
     #[test]
-    fn rejected_oversized_update_keeps_previous_record() {
+    fn windows_secret_size_limit_is_exact_and_platform_specific() {
+        assert_eq!(validate_secret_size(MAX_SECRET_BYTES, true), Ok(()));
+        assert_eq!(
+            validate_secret_size(MAX_SECRET_BYTES + 1, true),
+            Err(StorageError::TooLarge)
+        );
+        assert_eq!(validate_secret_size(MAX_SECRET_BYTES + 1, false), Ok(()));
+    }
+
+    #[test]
+    fn oversized_update_preserves_the_record_only_where_rejected() {
         let mock = keyring_core::mock::Store::new().unwrap();
         let a = store(&mock, &root("connector-limit"));
         let overhead = serde_json::to_vec(&record("")).unwrap().len();
@@ -176,8 +192,13 @@ mod tests {
         a.write(&record(&fits)).unwrap();
         assert_eq!(a.read().unwrap().unwrap().access_token, fits);
         let over = format!("{}é", "x".repeat(MAX_SECRET_BYTES - overhead - 1));
-        assert_eq!(a.write(&record(&over)), Err(StorageError::TooLarge));
-        assert_eq!(a.read().unwrap().unwrap().access_token, fits);
+        if cfg!(windows) {
+            assert_eq!(a.write(&record(&over)), Err(StorageError::TooLarge));
+            assert_eq!(a.read().unwrap().unwrap().access_token, fits);
+        } else {
+            a.write(&record(&over)).unwrap();
+            assert_eq!(a.read().unwrap().unwrap().access_token, over);
+        }
     }
 
     #[test]
