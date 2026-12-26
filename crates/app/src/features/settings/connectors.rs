@@ -7,7 +7,7 @@ use super::{
 };
 use crate::shared::{button::ActionButton, data_dir, language};
 use gpui_kit::{assets::IconName, prelude::FluentBuilder, *};
-use pi_rpc::connector_credentials::CredentialStore;
+use pi_rpc::connector_credentials::{CredentialStore, StorageError};
 
 #[derive(Default)]
 pub(super) struct Connection {
@@ -24,11 +24,19 @@ enum Status {
     Saving,
     Connected,
     LoginFailed,
+    RefreshFailed,
     StoreFailed,
 }
 
-fn store() -> Option<CredentialStore> {
-    CredentialStore::new(&data_dir::app()?).ok()
+// Multiple Settings windows can share a login. Keep refresh and its write
+// together so a late response cannot undo a local disconnect or a new login.
+fn with_store<T>(
+    op: impl FnOnce(&CredentialStore) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    static ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ACCESS.lock().map_err(|_| StorageError::Unavailable)?;
+    let root = data_dir::app().ok_or(StorageError::InvalidRoot)?;
+    op(&CredentialStore::new(&root)?)
 }
 
 impl SettingsView {
@@ -42,15 +50,23 @@ impl SettingsView {
         if cx.has_global::<super::InertSettingsProbes>() {
             return;
         }
-        if matches!(self.connectors.status, Status::Authorizing | Status::Saving) {
+        if matches!(self.connectors.status, Status::Authorizing | Status::Saving)
+            || (self.connectors.status == Status::Checking && self.connectors.task.is_some())
+        {
             return;
         }
         self.set_connection(Status::Checking, cx);
         self.connectors.task = Some(cx.spawn(async move |this, cx| {
-            let status = smol::unblock(|| match store().and_then(|store| store.read().ok()) {
-                Some(Some(_)) => Status::Connected,
-                Some(None) => Status::SignedOut,
-                None => Status::StoreFailed,
+            let status = smol::unblock(|| {
+                match with_store(|store| {
+                    let now = oauth::now().ok_or(StorageError::RefreshFailed)?;
+                    store.read_current(now, oauth::refresh)
+                }) {
+                    Ok(Some(_)) => Status::Connected,
+                    Ok(None) => Status::SignedOut,
+                    Err(StorageError::RefreshFailed) => Status::RefreshFailed,
+                    Err(_) => Status::StoreFailed,
+                }
             })
             .await;
             let _ = this.update(cx, |view, cx| view.set_connection(status, cx));
@@ -66,13 +82,13 @@ impl SettingsView {
                 self.set_connection(Status::SignedOut, cx);
             }
             Status::StoreFailed => self.check_composio(cx),
-            Status::Connected => {
+            Status::Connected | Status::RefreshFailed => {
                 self.set_connection(Status::Saving, cx);
                 self.connectors.task = Some(cx.spawn(async move |this, cx| {
-                    let removed = smol::unblock(|| store()?.delete().ok()).await;
+                    let removed = smol::unblock(|| with_store(CredentialStore::delete)).await;
                     let _ = this.update(cx, |view, cx| {
                         view.set_connection(
-                            if removed.is_some() {
+                            if removed.is_ok() {
                                 Status::SignedOut
                             } else {
                                 Status::StoreFailed
@@ -107,10 +123,11 @@ impl SettingsView {
                     {
                         return;
                     }
-                    let saved = smol::unblock(move || store()?.write(&credentials).ok()).await;
+                    let saved =
+                        smol::unblock(move || with_store(|store| store.write(&credentials))).await;
                     let _ = this.update(cx, |view, cx| {
                         view.set_connection(
-                            if saved.is_some() {
+                            if saved.is_ok() {
                                 Status::Connected
                             } else {
                                 Status::StoreFailed
@@ -147,6 +164,11 @@ impl SettingsView {
                 Tone::Danger,
                 "connectors.login_failed",
                 Some("connectors.connect"),
+            ),
+            Status::RefreshFailed => (
+                Tone::Danger,
+                "connectors.refresh_failed",
+                Some("connectors.disconnect"),
             ),
             Status::StoreFailed => (
                 Tone::Danger,

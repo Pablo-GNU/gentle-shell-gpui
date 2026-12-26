@@ -5,10 +5,10 @@ pub mod availability;
 use serde::Deserialize;
 use std::fmt;
 
-const RESOURCE: &str = "https://connect.composio.dev/mcp";
+pub const RESOURCE: &str = "https://connect.composio.dev/mcp";
 const ISSUER: &str = "https://connect.composio.dev";
 const AUTHORIZE: &str = "https://connect.composio.dev/oauth/authorize";
-const TOKEN: &str = "https://login.composio.dev/oauth2/token";
+pub const TOKEN: &str = "https://login.composio.dev/oauth2/token";
 const REGISTER: &str = "https://login.composio.dev/oauth2/register";
 
 /// Endpoints pinned to the intended Connect service after metadata validation.

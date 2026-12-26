@@ -31,6 +31,7 @@ pub enum StorageError {
     TooLarge,
     Corrupt,
     Unavailable,
+    RefreshFailed,
 }
 
 /// A single installation-scoped native keyring entry.
@@ -101,6 +102,24 @@ impl CredentialStore {
         }
     }
 
+    /// The caller serializes the whole check with sign-in and disconnect.
+    /// Never release rotated credentials until they are safely stored.
+    pub fn read_current(
+        &self,
+        now: u64,
+        refresh: impl FnOnce(&Credentials) -> Option<Credentials>,
+    ) -> Result<Option<Credentials>, StorageError> {
+        let Some(saved) = self.read()? else {
+            return Ok(None);
+        };
+        if saved.expires_at > now {
+            return Ok(Some(saved));
+        }
+        let renewed = refresh(&saved).ok_or(StorageError::RefreshFailed)?;
+        self.write(&renewed)?;
+        Ok(Some(renewed))
+    }
+
     /// Replace the record only after serialization and size validation succeed.
     pub fn write(&self, credentials: &Credentials) -> Result<(), StorageError> {
         let bytes = serde_json::to_vec(credentials).map_err(|_| StorageError::Corrupt)?;
@@ -144,6 +163,45 @@ mod tests {
             refresh_token: "refresh".into(),
             expires_at: 123,
         }
+    }
+
+    #[test]
+    fn refresh_only_expired_credentials_and_persist_rotation() {
+        let mock = keyring_core::mock::Store::new().unwrap();
+        let entry = store(&mock, &root("connector-refresh"));
+        assert!(entry.read_current(123, |_| panic!()).unwrap().is_none());
+        entry.write(&record("old")).unwrap();
+        let current = entry.read_current(122, |_| panic!()).unwrap().unwrap();
+        assert_eq!(current.access_token, "old");
+        let renewed = entry
+            .read_current(123, |old| {
+                assert_eq!(old.refresh_token, "refresh");
+                Some(Credentials {
+                    expires_at: 423,
+                    refresh_token: "rotated".into(),
+                    ..record("new")
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(renewed.access_token, "new");
+        let saved = entry.read_current(124, |_| panic!()).unwrap().unwrap();
+        assert_eq!(saved.refresh_token, "rotated");
+        assert_eq!(saved.expires_at, 423);
+    }
+
+    #[test]
+    fn rejected_refresh_preserves_storage_without_returning_expired_access() {
+        let mock = keyring_core::mock::Store::new().unwrap();
+        let entry = store(&mock, &root("connector-denied"));
+        entry.write(&record("old")).unwrap();
+        assert!(matches!(
+            entry.read_current(124, |_| None),
+            Err(StorageError::RefreshFailed)
+        ));
+        assert_eq!(entry.read().unwrap().unwrap().access_token, "old");
+        entry.delete().unwrap();
+        assert!(entry.read_current(125, |_| panic!()).unwrap().is_none());
     }
 
     #[test]

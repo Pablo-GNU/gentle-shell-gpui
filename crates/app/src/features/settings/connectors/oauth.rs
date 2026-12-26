@@ -43,12 +43,16 @@ fn body(mut response: ureq::http::Response<ureq::Body>) -> Option<String> {
         .ok()
 }
 
-pub(super) fn begin(redirect: String) -> Option<(Login, String)> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
-        .into();
+        .into()
+}
+
+pub(super) fn begin(redirect: String) -> Option<(Login, String)> {
+    let agent = agent();
     let resource = body(
         agent
             .get("https://connect.composio.dev/.well-known/oauth-protected-resource/mcp")
@@ -110,6 +114,38 @@ pub(super) fn begin(redirect: String) -> Option<(Login, String)> {
         },
         url.into(),
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn validate_token_rotation_and_initial_grant() {
+    let reply = json!({"access_token":"new","token_type":"Bearer","expires_in":300});
+    let parse = |v: &serde_json::Value, previous| {
+        parse_token(&v.to_string(), "client".into(), previous, 100)
+    };
+    assert!(parse(&reply, None).is_none());
+    let saved = parse(&reply, Some("original")).unwrap();
+    assert_eq!(saved.refresh_token, "original");
+    assert_eq!(saved.access_token, "new");
+    assert_eq!(saved.expires_at, 400);
+    assert_eq!(saved.client_id, "client");
+    let mut rotated = reply.clone();
+    rotated["refresh_token"] = json!("next");
+    for previous in [None, Some("original")] {
+        assert_eq!(parse(&rotated, previous).unwrap().refresh_token, "next");
+    }
+    for (field, invalid) in [
+        ("access_token", json!(" ")),
+        ("refresh_token", json!("")),
+        ("refresh_token", json!(null)),
+        ("token_type", json!("Basic")),
+        ("expires_in", json!(0)),
+        ("expires_in", json!(u64::MAX)),
+    ] {
+        let mut bad = rotated.clone();
+        bad[field] = invalid;
+        assert!(parse(&bad, Some("original")).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -183,13 +219,6 @@ impl Login {
     }
 
     fn exchange(self, code: &str) -> Option<Credentials> {
-        #[derive(Deserialize)]
-        struct Token {
-            access_token: String,
-            refresh_token: String,
-            expires_in: u64,
-            token_type: String,
-        }
         let response = body(
             self.agent
                 .post(self.token_endpoint)
@@ -203,20 +232,71 @@ impl Login {
                 ])
                 .ok()?,
         )?;
-        let token: Token = serde_json::from_str(&response).ok()?;
-        if !token.token_type.eq_ignore_ascii_case("bearer")
-            || token.access_token.trim().is_empty()
-            || token.refresh_token.trim().is_empty()
-            || token.expires_in == 0
-        {
-            return None;
-        }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        Some(Credentials {
-            client_id: self.client,
-            access_token: token.access_token,
-            refresh_token: token.refresh_token,
-            expires_at: now.checked_add(token.expires_in)?,
-        })
+        parse_token(&response, self.client, None, now()?)
     }
+}
+
+pub(super) fn now() -> Option<u64> {
+    Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+pub(super) fn refresh(saved: &Credentials) -> Option<Credentials> {
+    use gentle_core::connectors::{RESOURCE, TOKEN};
+
+    let response = body(
+        agent()
+            .post(TOKEN)
+            .send_form([
+                ("grant_type", "refresh_token"),
+                ("client_id", saved.client_id.as_str()),
+                ("refresh_token", saved.refresh_token.as_str()),
+                ("resource", RESOURCE),
+            ])
+            .ok()?,
+    )?;
+    parse_token(
+        &response,
+        saved.client_id.clone(),
+        Some(&saved.refresh_token),
+        now()?,
+    )
+}
+
+fn parse_token(
+    response: &str,
+    client_id: String,
+    previous: Option<&str>,
+    now: u64,
+) -> Option<Credentials> {
+    #[derive(Deserialize)]
+    struct Token {
+        access_token: String,
+        // A refresh response may omit this field, but must not supply null.
+        #[serde(default, deserialize_with = "present_token")]
+        refresh_token: Option<String>,
+        expires_in: u64,
+        token_type: String,
+    }
+
+    fn present_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        String::deserialize(d).map(Some)
+    }
+
+    let token: Token = serde_json::from_str(response).ok()?;
+    let refresh_token = token
+        .refresh_token
+        .or_else(|| previous.map(str::to_owned))?;
+    if !token.token_type.eq_ignore_ascii_case("bearer")
+        || token.access_token.trim().is_empty()
+        || refresh_token.trim().is_empty()
+        || token.expires_in == 0
+    {
+        return None;
+    }
+    Some(Credentials {
+        client_id,
+        access_token: token.access_token,
+        refresh_token,
+        expires_at: now.checked_add(token.expires_in)?,
+    })
 }
