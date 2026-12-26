@@ -675,6 +675,8 @@ It installs what is missing (the skill into Gentle Shell, the diagram renderer i
 
 ### Configuration — Your Gentle Shell setup, in one place
 
+**Configuration → Integrations → MCP servers → Composio** opens your system browser to sign in. Return to the app to check whether the login was saved in the host operating system’s credential store. Cancel stops the pending login. Disconnect removes this device’s saved login, not your upstream accounts. Signing in alone does not grant agents access to tools.
+
 Your existing Gentle Shell setup: home, models, profiles, sign-ins, permission mode, persona, MCP, packages (install and remove), the Claude bridge's plan when `pi-claude-bridge` is already installed (the app doesn't offer it otherwise), and the theme picker: Gentle Shell's themes, your Pi themes (`<agent dir>/themes/`), popular terminal schemes, the solid **Studio** and **Studio Light** (a sober, high-contrast pair whose panes stay opaque at any transparency, for a professional, glass-free look), the warm solid **Clay** and **Clay Light** (a calm, cream-and-graphite pair with a terracotta accent, also opaque at any transparency) and **OLED Black** (true black that stays solid at any transparency, so an OLED screen keeps those pixels off; soft pearl text and the Gentle rose), applied app-wide and to terminals, remembered across launches.
 
 <details>

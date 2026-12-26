@@ -19,6 +19,7 @@ mod browser;
 mod bug_report;
 mod changelog;
 mod claude;
+mod connectors;
 mod devices;
 mod diagnostics;
 mod events;
@@ -98,6 +99,7 @@ pub struct SettingsView {
     /// interface language changes: the selector is on this screen, so
     /// without it the prompts stay in the language it was opened in.
     _language: Subscription,
+    connectors: connectors::Connection,
     changelog: changelog::Changelog,
     bug_report: bug_report::BugReport,
     compact_categories_open: bool,
@@ -281,6 +283,7 @@ impl SettingsView {
                 window,
                 |this, window, cx| this.refresh_placeholders(window, cx),
             ),
+            connectors: connectors::Connection::default(),
             changelog: changelog::Changelog::default(),
             bug_report: bug_report::BugReport::new(window, cx),
             _workspace_sub: cx.observe(&workspace, |this, workspace, cx| {

@@ -70,9 +70,11 @@ impl SettingsView {
             }),
             SettingsPage::DevicesDevices => Some(devices::devices(self, cx)),
             SettingsPage::DevicesBrowser => Some(page_.child(self.browser_section(cx))),
-            SettingsPage::IntegrationsMcp => {
-                snapshot.map(|s| page_.child(integrations::mcp(s, cx)))
-            }
+            SettingsPage::IntegrationsMcp => snapshot.map(|s| {
+                page_
+                    .child(self.composio_section(cx))
+                    .child(integrations::mcp(s, cx))
+            }),
             SettingsPage::IntegrationsMaestro => Some(integrations::maestro(self, cx)),
             SettingsPage::IntegrationsMusic => Some(page_.child(self.music_section(cx))),
             SettingsPage::IntegrationsTower => Some(page_.child(self.tower_section(cx))),

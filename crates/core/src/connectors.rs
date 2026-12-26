@@ -88,6 +88,42 @@ pub fn validate_composio_metadata(
     })
 }
 
+/// A response bound to the current desktop authorization attempt.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub enum Callback {
+    Code(String),
+    Denied,
+}
+
+/// Unrelated or ambiguous requests do not end the active login.
+pub fn parse_callback(target: &str, expected_state: &str) -> Option<Callback> {
+    let query = target.strip_prefix("/callback?")?;
+    let (mut code, mut state, mut issuer, mut error) = (None, None, None, None);
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let field = match name.as_ref() {
+            "code" => &mut code,
+            "state" => &mut state,
+            "iss" => &mut issuer,
+            "error" => &mut error,
+            _ => continue,
+        };
+        if field.replace(value).is_some() {
+            return None;
+        }
+    }
+    if expected_state.is_empty()
+        || state.as_deref() != Some(expected_state)
+        || issuer.is_some_and(|iss| iss != ISSUER)
+    {
+        return None;
+    }
+    match (code, error) {
+        (Some(code), None) if !code.is_empty() => Some(Callback::Code(code.into_owned())),
+        (None, Some(error)) if !error.is_empty() => Some(Callback::Denied),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::availability::{Origin, eligible};
@@ -139,6 +175,43 @@ mod tests {
             Some(Origin::DirectProcess),
             "linux"
         ));
+    }
+
+    #[test]
+    fn callback_requires_a_single_code_and_the_original_state() {
+        let parse = |path| super::parse_callback(path, "nonce");
+        assert_eq!(
+            parse("/callback?code=a%2Bb&state=nonce"),
+            Some(super::Callback::Code("a+b".into()))
+        );
+        for path in [
+            "/other?code=a&state=nonce",
+            "/callback?code=a",
+            "/callback?code=a&state=other",
+            "/callback?code=a&state=nonce&state=nonce",
+            "/callback?code=a&state=nonce&code=b",
+            "/callback?code=&state=nonce",
+            "/callback?code=a&state=nonce&error=denied",
+            "/callback?code=a&state=nonce&iss=https://other.example",
+        ] {
+            assert!(parse(path).is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_matching_denial_ends_authorization() {
+        use super::{Callback, parse_callback};
+        assert_eq!(
+            parse_callback("/callback?error=access_denied&state=nonce", "nonce"),
+            Some(Callback::Denied)
+        );
+        for path in [
+            "/callback?error=access_denied&state=wrong",
+            "/callback?state=nonce&state=wrong&error=access_denied",
+            "/callback?error=access_denied&error=other&state=nonce",
+        ] {
+            assert_eq!(parse_callback(path, "nonce"), None);
+        }
     }
 
     fn resource() -> Value {
