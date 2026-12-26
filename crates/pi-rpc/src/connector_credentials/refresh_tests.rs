@@ -22,6 +22,64 @@ fn expired() -> Credentials {
 }
 
 #[test]
+fn fresh_login_needs_no_lock_directory() {
+    let store = mock_store();
+    let saved = Credentials {
+        expires_at: 20,
+        ..expired()
+    };
+    store.write(&saved).unwrap();
+    let root = std::env::temp_dir().join(format!("missing-locks-{}", std::process::id()));
+    assert!(!root.exists());
+    let current = refresh_checked(&root, &store, 2, |_| panic!()).unwrap();
+    assert!(current.as_ref() == Some(&saved));
+    assert!(!root.exists());
+}
+
+#[test]
+fn replacement_during_refresh_is_returned_and_kept() {
+    let store = mock_store();
+    store.write(&expired()).unwrap();
+    let root = std::env::temp_dir().join(format!("new-login-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let replacement = Credentials {
+        client_id: "new".into(),
+        expires_at: 20,
+        ..expired()
+    };
+    let current = refresh_checked(&root, &store, 2, |_| {
+        with_store(&root, |_| store.write(&replacement)).unwrap();
+        Some(Credentials {
+            expires_at: 30,
+            ..expired()
+        })
+    })
+    .unwrap();
+    assert!(current.as_ref() == Some(&replacement));
+    assert!(store.read().unwrap().as_ref() == Some(&replacement));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn exhausted_generation_rejects_mutation_before_keyring_write() {
+    let store = mock_store();
+    store.write(&expired()).unwrap();
+    let root = std::env::temp_dir().join(format!("full-revision-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join(".connectors-store.lock"), u64::MAX.to_string()).unwrap();
+    let result = with_store(&root, |_| {
+        store.write(&Credentials {
+            expires_at: 20,
+            ..expired()
+        })
+    });
+    assert_eq!(result, Err(StorageError::Unavailable));
+    assert!(store.read().unwrap().as_ref() == Some(&expired()));
+    assert_eq!(revision(&root).unwrap(), u64::MAX);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn refresh_posts_form_and_saves_rotation() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/token", listener.local_addr().unwrap());

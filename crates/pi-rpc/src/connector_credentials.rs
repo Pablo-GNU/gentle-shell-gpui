@@ -66,15 +66,32 @@ fn revision_of(file: &mut std::fs::File) -> Result<u64, StorageError> {
     }
 }
 
-fn advance(file: &mut std::fs::File) -> Result<(), StorageError> {
+fn set_revision(file: &mut std::fs::File, next: u64) -> Result<(), StorageError> {
     use std::io::{Seek, Write};
-    let next = revision_of(file)?
-        .checked_add(1)
-        .ok_or(StorageError::Unavailable)?;
     file.rewind().map_err(|_| StorageError::Unavailable)?;
     write!(file, "{next}").map_err(|_| StorageError::Unavailable)?;
     file.set_len(next.to_string().len() as u64)
         .map_err(|_| StorageError::Unavailable)
+}
+
+// Reserve under the store lock. Never report a disk failure after committing
+// the keyring change. A rejected mutation must not supersede a pending refresh.
+fn mutate<T>(
+    file: &mut std::fs::File,
+    op: impl FnOnce() -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let before = revision_of(file)?;
+    set_revision(
+        file,
+        before.checked_add(1).ok_or(StorageError::Unavailable)?,
+    )?;
+    match op() {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            set_revision(file, before)?;
+            Err(error)
+        }
+    }
 }
 
 /// Snapshot the mutation generation before starting an interactive sign-in.
@@ -92,8 +109,8 @@ pub fn write_if_unchanged(
     if revision_of(&mut guard)? != expected {
         return Err(StorageError::Unavailable);
     }
-    CredentialStore::new(root)?.write(credentials)?;
-    advance(&mut guard)
+    let store = CredentialStore::new(root)?;
+    mutate(&mut guard, || store.write(credentials))
 }
 
 /// Serialize a short credential-store mutation across host processes.
@@ -102,9 +119,8 @@ pub fn with_store<T>(
     op: impl FnOnce(&CredentialStore) -> Result<T, StorageError>,
 ) -> Result<T, StorageError> {
     let mut guard = lock(root, ".connectors-store.lock")?;
-    let result = op(&CredentialStore::new(root)?)?;
-    advance(&mut guard)?;
-    Ok(result)
+    let store = CredentialStore::new(root)?;
+    mutate(&mut guard, || op(&store))
 }
 
 fn now() -> Option<u64> {
@@ -154,6 +170,13 @@ fn refresh_checked(
     at: u64,
     refresh: impl FnOnce(&Credentials) -> Option<Credentials>,
 ) -> Result<Option<Credentials>, StorageError> {
+    // Reading a current login doesn't need writable app data. Recheck after
+    // acquiring the refresh lock: another process may already have renewed it.
+    let login = store.read()?;
+    if login.as_ref().is_none_or(|saved| saved.expires_at > at) {
+        return Ok(login);
+    }
+    let _refresh = lock(root, ".connectors-refresh.lock")?;
     let (saved, revision) = {
         let mut guard = lock(root, ".connectors-store.lock")?;
         let Some(saved) = store.read()? else {
@@ -166,18 +189,17 @@ fn refresh_checked(
     };
     let result = refresh(&saved);
     let mut guard = lock(root, ".connectors-store.lock")?;
-    if revision_of(&mut guard)? != revision || store.read()?.as_ref() != Some(&saved) {
-        return Ok(None);
+    let current = store.read()?;
+    if revision_of(&mut guard)? != revision || current.as_ref() != Some(&saved) {
+        return Ok(current.filter(|login| login.expires_at > at));
     }
     let renewed = result.ok_or(StorageError::RefreshFailed)?;
-    store.write(&renewed)?;
-    advance(&mut guard)?;
+    mutate(&mut guard, || store.write(&renewed))?;
     Ok(Some(renewed))
 }
 
 /// Read the host credential afresh and renew an expired token on use.
 pub fn current(root: &Path) -> Result<Option<Credentials>, StorageError> {
-    let _refresh = lock(root, ".connectors-refresh.lock")?;
     let store = CredentialStore::new(root)?;
     refresh_checked(
         root,
